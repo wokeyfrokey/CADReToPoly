@@ -99,9 +99,10 @@ def _count_tangent_edges(face, edge_face_buckets, cos_tol=0.985):
     return tangent_count
 
 
-def classify_shape(shape, fillet_max_radius=10.0):
+def classify_shape_with_map(shape, fillet_max_radius=10.0):
     """
-    Classifies every B-Rep face in `shape` as 'FLAT', 'FILLET', or 'CURVED'.
+    Classifies every B-Rep face in `shape` as 'FLAT', 'FILLET', or 'CURVED',
+    and also returns the edge-to-face adjacency buckets for downstream meshing.
     `fillet_max_radius` is in STEP file units (typically mm from Fusion 360).
     """
     edge_face_buckets = _build_edge_face_map(shape)
@@ -140,4 +141,13 @@ def classify_shape(shape, fillet_max_radius=10.0):
         results.append((face, category))
         exp.Next()
 
+    return results, edge_face_buckets
+
+
+def classify_shape(shape, fillet_max_radius=10.0):
+    """
+    Classifies every B-Rep face in `shape` as 'FLAT', 'FILLET', or 'CURVED'.
+    `fillet_max_radius` is in STEP file units (typically mm from Fusion 360).
+    """
+    results, _ = classify_shape_with_map(shape, fillet_max_radius=fillet_max_radius)
     return results
