@@ -114,11 +114,28 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         name="Flat Face Mode",
         description="How planar CAD faces are meshed",
         items=[
-            ('NGON', "Clean N-gons", "Minimal N-gons with zero unnecessary internal subdivisions"),
+            ('TOPOLOGY_QUAD', "Topology Quads (Smart Flow)", "Supporting loops + 3-to-1 pole step-downs + planar quad relaxation"),
+            ('NGON', "Clean N-gons", "Minimal N-gons with optional supporting collar around holes"),
             ('PLANAR_QUAD', "Planar Quads", "Triangulate and join planar faces into quads"),
             ('PLANAR_TRI', "Planar Tris", "Triangulate planar faces"),
         ],
-        default='NGON',
+        default='TOPOLOGY_QUAD',
+        update=_on_live_preview_update,
+    )
+
+    enable_stepdown: BoolProperty(
+        name="Quad Step-Down (Poles)",
+        description="Use symmetric 3-to-1 quad reducers (3-pole/5-pole transitions) to step down dense extrusion loops on flat planes",
+        default=True,
+        update=_on_live_preview_update,
+    )
+
+    relax_iterations: IntProperty(
+        name="Quad Relaxation",
+        description="Planar Laplacian relaxation passes to equalize quad sizes and aspect ratios",
+        default=8,
+        min=0,
+        max=24,
         update=_on_live_preview_update,
     )
 
@@ -191,6 +208,8 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
             "fillet_max_radius": self.fillet_max_radius,
             "curve_resolution": self.curve_resolution,
             "flat_face_mode": self.flat_face_mode,
+            "enable_stepdown": self.enable_stepdown,
+            "relax_iterations": self.relax_iterations,
             "hole_collar": self.hole_collar,
             "hole_collar_width": self.hole_collar_width,
             "hole_collar_rings": self.hole_collar_rings,

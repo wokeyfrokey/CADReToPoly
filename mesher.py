@@ -27,6 +27,7 @@ from OCP.GeomAbs import (
 from OCP.gp import gp_Pnt, gp_Vec
 
 from .classifier import classify_shape_with_map, _edge_midpoint_key
+from . import topology
 
 # OCCT 8.0 turned TopoDS into a namespace (TopoDS.Wire / TopoDS.Edge);
 # fall back to OCCT 7.x static methods if needed.
@@ -1431,117 +1432,180 @@ def _mesh_periodic_ring(
 # Stage 3: Flat & Trimmed Face Handler
 # ---------------------------------------------------------------------------
 
+def _emit_planar_patch_to_bmesh(
+    bm, vert_map, surf, patch, pinned_vert_map, plane_n,
+    cat_slot, cad_idx, cad_idx_layer, vert_normals, scale
+):
+    """
+    Transfers a 2D `topology.PlanarPatch2D` onto the 3D OCCT plane `surf` and
+    creates its bmesh faces, reusing exact shared `BMVert`s for pinned boundary
+    indices so neighboring CAD faces remain 100% watertight.
+    Returns (patch_bm_verts, created_bm_faces).
+    """
+    bm_verts = [None] * len(patch.points)
+    for idx, (u, v) in enumerate(patch.points):
+        if idx in pinned_vert_map:
+            bv = pinned_vert_map[idx]
+        else:
+            pnt = surf.Value(u, v)
+            bv = _get_or_create_vert(bm, vert_map, pnt, scale)
+        bm_verts[idx] = bv
+        if plane_n is not None:
+            vert_normals[(cad_idx, bv)] = plane_n
+
+    created = []
+    for face_indices in patch.faces:
+        f_verts = tuple(bm_verts[i] for i in face_indices)
+        f = _make_bm_face(bm, f_verts, cat_slot, cad_idx, cad_idx_layer, plane_n)
+        if f is not None:
+            created.append(f)
+    return bm_verts, created
+
+
 def _mesh_flat_face(
     bm, vert_map, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
     cad_idx_layer, vert_normals, params
 ):
     """
-    Meshes a planar face as clean N-gons (with minimal hole bridges) or planar quads/tris.
-    When `hole_collar` is enabled, generates a concentric pure-quad support ring
-    around every inner hole/boss footprint on the plane before filling the outer region.
+    Topology-aware planar face mesher:
+      - Simple flat faces (no holes):
+          * If `flat_face_mode == 'TOPOLOGY_QUAD'` and a 4-sided flat face has
+            a dense curved extrusion on one side (e.g. 13|2|2|2), uses
+            `topology.plan_dense_boundary_flat_patch` for T-junction-free
+            quad step-downs + relaxation.
+          * Otherwise clean N-gon, Planar Quads, or Planar Tris.
+      - Flat faces WITH interior extrusions / holes (`inner_runs`):
+          * Uses `topology.plan_interior_extrusion_patch` to build supporting
+            boundary loops, symmetric 3-to-1 pole step-downs, and planar
+            Laplacian relaxation.
+          * If the reduced loop matches the outer boundary 1-to-1, bridges
+            directly with 100% pure quads; otherwise fills the simplified outer
+            annulus cleanly and dissolves/joins according to `flat_face_mode`.
     """
     flat_face_mode = params["flat_face_mode"]
+    scale = params["scale_factor"]
+    enable_stepdown = bool(params.get("enable_stepdown", True))
+    relax_iters = int(params.get("relax_iterations", 8))
+
     outer_verts, outer_uvs = _runs_to_loop_with_uvs(outer_runs, face)
     if len(outer_verts) < 3:
         return
 
-    # Constant plane normal from midpoint of first outer UV
+    # Constant plane normal from first outer UV
     plane_n = _surface_normal(gprop, outer_uvs[0][0], outer_uvs[0][1])
 
+    # --- Case 1: Flat face WITHOUT inner holes ---
     if not inner_runs:
+        # Check for boundary-touching dense extrusion (e.g. 13|2|2|2) in Topology Quad mode
+        if flat_face_mode == "TOPOLOGY_QUAD" and enable_stepdown and len(outer_runs) == 4:
+            surf = BRepAdaptor_Surface(face, True)
+            sides_v = []
+            sides_uv = []
+            for edge, verts in outer_runs:
+                uvs = _sample_edge_uvs_matching_verts(edge, face, verts)
+                sides_v.append(list(verts))
+                sides_uv.append(uvs)
+
+            patch = topology.plan_dense_boundary_flat_patch(sides_uv, relax_iters=relax_iters)
+            if patch is not None:
+                # Map pinned patch points back to exact shared boundary BMVerts
+                pinned_map = {}
+                # Match every pinned (u, v) to the corresponding boundary BMVert
+                boundary_lookup = []
+                for sv, suv in zip(sides_v, sides_uv):
+                    for bv, uv in zip(sv, suv):
+                        boundary_lookup.append((uv, bv))
+                for pidx in patch.pinned:
+                    pu, pv = patch.points[pidx]
+                    best_bv = None
+                    best_d = 1e9
+                    for (bu, bv_u), bv in boundary_lookup:
+                        d = (pu - bu) * (pu - bu) + (pv - bv_u) * (pv - bv_u)
+                        if d < best_d:
+                            best_d = d
+                            best_bv = bv
+                    if best_bv is not None and best_d < 1e-4:
+                        pinned_map[pidx] = best_bv
+
+                _emit_planar_patch_to_bmesh(
+                    bm, vert_map, surf, patch, pinned_map, plane_n,
+                    cat_slot, cad_idx, cad_idx_layer, vert_normals, scale,
+                )
+                return
+
         for v in outer_verts:
             if plane_n is not None:
                 vert_normals[(cad_idx, v)] = plane_n
 
         f = _make_bm_face(bm, outer_verts, cat_slot, cad_idx, cad_idx_layer, plane_n)
-        if f is not None and flat_face_mode in ("PLANAR_TRI", "PLANAR_QUAD"):
-            res = bmesh.ops.triangulate(bm, faces=[f])
-            if flat_face_mode == "PLANAR_QUAD" and res.get("faces"):
-                bmesh.ops.join_triangles(
-                    bm,
-                    faces=res["faces"],
-                    angle_face_threshold=0.05,
-                    angle_shape_threshold=0.7,
-                )
+        if f is not None and flat_face_mode in ("PLANAR_TRI", "PLANAR_QUAD", "TOPOLOGY_QUAD"):
+            if len(outer_verts) > 4:
+                res = bmesh.ops.triangulate(bm, faces=[f])
+                if flat_face_mode in ("PLANAR_QUAD", "TOPOLOGY_QUAD") and res.get("faces"):
+                    bmesh.ops.join_triangles(
+                        bm,
+                        faces=res["faces"],
+                        angle_face_threshold=0.05,
+                        angle_shape_threshold=0.7,
+                    )
         return
 
-    # Collect all inner hole loops
-    outer_2d = [Vector((u, v)) for (u, v) in outer_uvs]
-    holes_data = []
+    # --- Case 2: Flat face WITH interior extrusions / holes ---
+    surf = BRepAdaptor_Surface(face, True)
+    outer_2d_tuples = [(u, v) for (u, v) in outer_uvs]
+    holes_verts = []
+    holes_2d_tuples = []
     for hole_runs in inner_runs:
         h_verts, h_uvs = _runs_to_loop_with_uvs(hole_runs, face)
         if len(h_verts) >= 3:
-            holes_data.append((h_verts, [Vector((u, v)) for (u, v) in h_uvs]))
+            holes_verts.append(h_verts)
+            holes_2d_tuples.append([(u, v) for (u, v) in h_uvs])
 
-    # Optional concentric quad support collar(s) around each inner hole / filleted boss
     use_collar = bool(params.get("hole_collar", True))
     req_collar_w = float(params.get("hole_collar_width", 2.0))
     collar_rings = max(1, int(params.get("hole_collar_rings", 1)))
-    scale = params["scale_factor"]
+    do_stepdown = enable_stepdown and (flat_face_mode in ("TOPOLOGY_QUAD", "PLANAR_QUAD"))
 
-    active_inner_loops = []
-    if use_collar and req_collar_w > 0.01 and holes_data:
-        surf = BRepAdaptor_Surface(face, True)
-        for h_idx, (h_verts, h_2d) in enumerate(holes_data):
-            # Compute minimum safe clearance to outer boundary and all other holes
-            min_clear = float("inf")
-            n_out = len(outer_2d)
-            for p in h_2d:
-                for k in range(n_out):
-                    d = _point_to_segment_dist_2d(p, outer_2d[k], outer_2d[(k + 1) % n_out])
-                    if d < min_clear:
-                        min_clear = d
-            for other_idx, (_, other_2d) in enumerate(holes_data):
-                if other_idx == h_idx:
-                    continue
-                n_oth = len(other_2d)
-                for p in h_2d:
-                    for k in range(n_oth):
-                        d = _point_to_segment_dist_2d(p, other_2d[k], other_2d[(k + 1) % n_oth])
-                        if d < min_clear:
-                            min_clear = d
+    if use_collar and req_collar_w > 0.01 and holes_2d_tuples:
+        patch, outer_idx, active_inner_rings, fully_solved = topology.plan_interior_extrusion_patch(
+            outer_2d_tuples,
+            holes_2d_tuples,
+            collar_width=req_collar_w,
+            collar_rings=collar_rings,
+            enable_stepdown=do_stepdown,
+            relax_iters=relax_iters,
+        )
 
-            total_safe_w = min(req_collar_w * collar_rings, 0.40 * min_clear)
-            step_w = total_safe_w / collar_rings
-            if step_w > 0.05:
-                prev_verts = h_verts
-                prev_2d = h_2d
-                for hv in h_verts:
-                    if plane_n is not None:
-                        vert_normals[(cad_idx, hv)] = plane_n
+        # Build pinned_map: patch vertex index -> exact shared CAD boundary BMVert
+        pinned_map = {}
+        for idx, bv in zip(outer_idx, outer_verts):
+            pinned_map[idx] = bv
+        cursor = len(outer_idx)
+        for h_verts in holes_verts:
+            for bv in h_verts:
+                pinned_map[cursor] = bv
+                cursor += 1
 
-                for ring_i in range(1, collar_rings + 1):
-                    collar_2d = _compute_outward_offset_loop_2d(h_2d, step_w * ring_i)
-                    collar_verts = []
-                    for p2 in collar_2d:
-                        pnt = surf.Value(p2.x, p2.y)
-                        cv = _get_or_create_vert(bm, vert_map, pnt, scale)
-                        collar_verts.append(cv)
-                        if plane_n is not None:
-                            vert_normals[(cad_idx, cv)] = plane_n
+        patch_bm_verts, _ = _emit_planar_patch_to_bmesh(
+            bm, vert_map, surf, patch, pinned_map, plane_n,
+            cat_slot, cad_idx, cad_idx_layer, vert_normals, scale,
+        )
 
-                    nh = len(prev_verts)
-                    for i in range(nh):
-                        i_next = (i + 1) % nh
-                        q = (prev_verts[i], prev_verts[i_next], collar_verts[i_next], collar_verts[i])
-                        _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, plane_n)
+        if fully_solved:
+            return
 
-                    prev_verts = collar_verts
-                    prev_2d = collar_2d
-
-                active_inner_loops.append((prev_verts, prev_2d))
-            else:
-                active_inner_loops.append((h_verts, h_2d))
+        # Fill only the remaining simplified outer annulus between outer_idx and active_inner_rings
+        all_verts = [patch_bm_verts[i] for i in outer_idx]
+        poly_loops_2d = [[Vector(patch.points[i]) for i in outer_idx]]
+        for ring_idx in active_inner_rings:
+            all_verts.extend(patch_bm_verts[i] for i in ring_idx)
+            poly_loops_2d.append([Vector(patch.points[i]) for i in ring_idx])
     else:
-        active_inner_loops = holes_data
-
-    # Tessellate remaining flat region between outer loop and (collar or hole) inner loops
-    all_verts = list(outer_verts)
-    poly_loops_2d = [outer_2d]
-
-    for i_verts, i_2d in active_inner_loops:
-        all_verts.extend(i_verts)
-        poly_loops_2d.append(i_2d)
+        all_verts = list(outer_verts)
+        poly_loops_2d = [[Vector(p) for p in outer_2d_tuples]]
+        for h_verts, h_2d in zip(holes_verts, holes_2d_tuples):
+            all_verts.extend(h_verts)
+            poly_loops_2d.append([Vector(p) for p in h_2d])
 
     for v in all_verts:
         if plane_n is not None:
@@ -1563,7 +1627,7 @@ def _mesh_flat_face(
 
     if flat_face_mode == "NGON":
         _dissolve_coplanar_interior_edges(bm, created_faces)
-    elif flat_face_mode == "PLANAR_QUAD" and created_faces:
+    elif flat_face_mode in ("PLANAR_QUAD", "TOPOLOGY_QUAD") and created_faces:
         bmesh.ops.join_triangles(
             bm,
             faces=created_faces,
