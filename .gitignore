@@ -1,0 +1,13 @@
+# Blender test & backup files
+*.blend
+*.blend1
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Large OpenCASCADE wheels (re-download via pip)
+wheels/*.whl
+
+# Built extension packages
+*.zip
