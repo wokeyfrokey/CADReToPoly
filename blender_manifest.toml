@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "cadretopoly"
+version = "0.1.0"
+name = "CADReToPoly"
+tagline = "Math-to-quad retopology for CAD STEP files"
+maintainer = "wokeyfrokey"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+platforms = ["windows-x64"]
+
+wheels = [
+  "./wheels/cadquery_ocp_novtk-8.0.1.1.0-cp313-cp313-win_amd64.whl",
+  "./wheels/cadquery_ocp_proxy-8.0.1.1.0-py3-none-any.whl",
+]
+
+[permissions]
+files = "Import .STEP CAD files from disk"
