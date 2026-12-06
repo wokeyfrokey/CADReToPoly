@@ -18,3 +18,11 @@ wheels = [
 
 [permissions]
 files = "Import .STEP CAD files from disk"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.git/",
+  "/*.zip",
+  "/build.bat",
+]
