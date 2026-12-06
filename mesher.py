@@ -119,6 +119,12 @@ def write_debug_csv(out_path, step_filepath, params, stats):
             "outer_edge_verts",
             "inner_wire_count",
             "mesher_path",
+            "topo_strategy",
+            "topo_attempted",
+            "topo_rejections",
+            "mean_quad_aspect",
+            "max_quad_aspect",
+            "poles_3_5_6p",
             "out_quads",
             "out_tris",
             "out_ngons",
@@ -134,6 +140,12 @@ def write_debug_csv(out_path, step_filepath, params, stats):
                 rec["outer_edge_verts"],
                 rec["inner_wire_count"],
                 rec["mesher_path"],
+                rec.get("topo_strategy", ""),
+                rec.get("topo_attempted", ""),
+                rec.get("topo_rejections", ""),
+                rec.get("mean_quad_aspect", ""),
+                rec.get("max_quad_aspect", ""),
+                rec.get("poles_3_5_6p", ""),
                 rec["out_quads"],
                 rec["out_tris"],
                 rec["out_ngons"],
@@ -1508,9 +1520,7 @@ def _mesh_flat_face(
 
             patch = topology.plan_dense_boundary_flat_patch(sides_uv, relax_iters=relax_iters)
             if patch is not None:
-                # Map pinned patch points back to exact shared boundary BMVerts
                 pinned_map = {}
-                # Match every pinned (u, v) to the corresponding boundary BMVert
                 boundary_lookup = []
                 for sv, suv in zip(sides_v, sides_uv):
                     for bv, uv in zip(sv, suv):
@@ -1531,7 +1541,15 @@ def _mesh_flat_face(
                     bm, vert_map, surf, patch, pinned_map, plane_n,
                     cat_slot, cad_idx, cad_idx_layer, vert_normals, scale,
                 )
-                return
+                q = topology.evaluate_patch_quality(patch)
+                return {
+                    "topo_strategy": "dense_boundary_pocket",
+                    "topo_attempted": "dense_boundary_pocket",
+                    "topo_rejections": "",
+                    "mean_quad_aspect": q["mean_quad_aspect"],
+                    "max_quad_aspect": q["max_quad_aspect"],
+                    "poles_3_5_6p": f"{q['interior_poles']['3']}/{q['interior_poles']['5']}/{q['interior_poles']['6+']}",
+                }
 
         for v in outer_verts:
             if plane_n is not None:
@@ -1548,7 +1566,7 @@ def _mesh_flat_face(
                         angle_face_threshold=0.05,
                         angle_shape_threshold=0.7,
                     )
-        return
+        return {}
 
     # --- Case 2: Flat face WITH interior extrusions / holes ---
     surf = BRepAdaptor_Surface(face, True)
@@ -1566,8 +1584,8 @@ def _mesh_flat_face(
     collar_rings = max(1, int(params.get("hole_collar_rings", 1)))
     do_stepdown = enable_stepdown and (flat_face_mode in ("TOPOLOGY_QUAD", "PLANAR_QUAD"))
 
-    if use_collar and req_collar_w > 0.01 and holes_2d_tuples:
-        patch, outer_idx, active_inner_rings, fully_solved = topology.plan_interior_extrusion_patch(
+    if use_collar and req_collar_w > 0.01 and holes_2d_tuples and flat_face_mode in ("TOPOLOGY_QUAD", "PLANAR_QUAD"):
+        plan_res = topology.select_and_build_planar_topology(
             outer_2d_tuples,
             holes_2d_tuples,
             collar_width=req_collar_w,
@@ -1575,8 +1593,20 @@ def _mesh_flat_face(
             enable_stepdown=do_stepdown,
             relax_iters=relax_iters,
         )
+        patch = plan_res.patch
+        outer_idx = plan_res.outer_idx
+        active_inner_rings = plan_res.remaining_inner_rings
+        fully_solved = plan_res.fully_solved
+        q = plan_res.quality
+        diag_info = {
+            "topo_strategy": plan_res.strategy_selected,
+            "topo_attempted": "|".join(plan_res.strategies_attempted),
+            "topo_rejections": ";".join(f"{k}:{v}" for k, v in plan_res.rejection_reasons.items()),
+            "mean_quad_aspect": q["mean_quad_aspect"],
+            "max_quad_aspect": q["max_quad_aspect"],
+            "poles_3_5_6p": f"{q['interior_poles']['3']}/{q['interior_poles']['5']}/{q['interior_poles']['6+']}",
+        }
 
-        # Build pinned_map: patch vertex index -> exact shared CAD boundary BMVert
         pinned_map = {}
         for idx, bv in zip(outer_idx, outer_verts):
             pinned_map[idx] = bv
@@ -1592,15 +1622,15 @@ def _mesh_flat_face(
         )
 
         if fully_solved:
-            return
+            return diag_info
 
-        # Fill only the remaining simplified outer annulus between outer_idx and active_inner_rings
         all_verts = [patch_bm_verts[i] for i in outer_idx]
         poly_loops_2d = [[Vector(patch.points[i]) for i in outer_idx]]
         for ring_idx in active_inner_rings:
             all_verts.extend(patch_bm_verts[i] for i in ring_idx)
             poly_loops_2d.append([Vector(patch.points[i]) for i in ring_idx])
     else:
+        diag_info = {}
         all_verts = list(outer_verts)
         poly_loops_2d = [[Vector(p) for p in outer_2d_tuples]]
         for h_verts, h_2d in zip(holes_verts, holes_2d_tuples):
@@ -1634,6 +1664,7 @@ def _mesh_flat_face(
             angle_face_threshold=0.05,
             angle_shape_threshold=0.7,
         )
+    return diag_info
 
 
 def _mesh_trimmed_curved_face(
@@ -1864,13 +1895,14 @@ def build_retopo_mesh(shape, mesh_data, params):
         outer_runs, inner_runs = _extract_face_wires(face, sampled_buckets)
         edge_lens = [len(v) for _, v in outer_runs]
         used_path = "skipped"
+        topo_diag = {}
 
         if outer_runs:
             if category == "FLAT":
-                _mesh_flat_face(
+                topo_diag = _mesh_flat_face(
                     bm, vert_map, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
                     cad_idx_layer, vert_normals, params,
-                )
+                ) or {}
                 path_counts["flat"] += 1
                 used_path = "flat"
             else:
@@ -1930,6 +1962,12 @@ def build_retopo_mesh(shape, mesh_data, params):
             "outer_edge_verts": "|".join(str(x) for x in edge_lens),
             "inner_wire_count": len(inner_runs),
             "mesher_path": used_path,
+            "topo_strategy": topo_diag.get("topo_strategy", ""),
+            "topo_attempted": topo_diag.get("topo_attempted", ""),
+            "topo_rejections": topo_diag.get("topo_rejections", ""),
+            "mean_quad_aspect": topo_diag.get("mean_quad_aspect", ""),
+            "max_quad_aspect": topo_diag.get("max_quad_aspect", ""),
+            "poles_3_5_6p": topo_diag.get("poles_3_5_6p", ""),
             "out_quads": 0,
             "out_tris": 0,
             "out_ngons": 0,
