@@ -8,6 +8,8 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopAbs import TopAbs_WIRE, TopAbs_REVERSED
 from OCP.TopoDS import TopoDS
 from OCP.BRep import BRep_Tool
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.TopLoc import TopLoc_Location
 from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
 from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve, BRepAdaptor_Curve2d
 from OCP.BRepGProp import BRepGProp_Face
@@ -28,18 +30,20 @@ from .classifier import classify_shape_with_map, _edge_midpoint_key
 _to_wire = getattr(TopoDS, "Wire", None) or TopoDS.Wire_s
 _to_edge = getattr(TopoDS, "Edge", None) or TopoDS.Edge_s
 
-# In-memory cache of the most recently imported STEP shape for live re-meshing
+# In-memory cache of the most recently imported STEP shape (never mutated)
 _SHAPE_CACHE = {
     "shape": None,
     "filepath": "",
-    "object_name": "",
+    "preview_object_name": "",
+    "retopo_object_name": "",
 }
 
 
-def set_cached_shape(shape, filepath, object_name=""):
+def set_cached_shape(shape, filepath, preview_object_name="", retopo_object_name=""):
     _SHAPE_CACHE["shape"] = shape
     _SHAPE_CACHE["filepath"] = filepath
-    _SHAPE_CACHE["object_name"] = object_name
+    _SHAPE_CACHE["preview_object_name"] = preview_object_name
+    _SHAPE_CACHE["retopo_object_name"] = retopo_object_name
 
 
 def get_cached_shape():
@@ -50,12 +54,20 @@ def get_cached_filepath():
     return _SHAPE_CACHE["filepath"]
 
 
-def get_cached_object_name():
-    return _SHAPE_CACHE["object_name"]
+def get_preview_object_name():
+    return _SHAPE_CACHE["preview_object_name"]
 
 
-def set_cached_object_name(name):
-    _SHAPE_CACHE["object_name"] = name
+def set_preview_object_name(name):
+    _SHAPE_CACHE["preview_object_name"] = name
+
+
+def get_retopo_object_name():
+    return _SHAPE_CACHE["retopo_object_name"]
+
+
+def set_retopo_object_name(name):
+    _SHAPE_CACHE["retopo_object_name"] = name
 
 
 # ---------------------------------------------------------------------------
@@ -287,8 +299,21 @@ def _extract_face_wires(face, sampled_buckets):
             if not BRep_Tool.Degenerated_s(edge):
                 verts = _lookup_edge_verts(edge, sampled_buckets)
                 if verts and len(verts) >= 2:
+                    # Enforce head-to-tail continuity along the wire
+                    if edge_runs:
+                        prev_end = edge_runs[-1][1][-1]
+                        if verts[0] != prev_end and verts[-1] == prev_end:
+                            verts = list(reversed(verts))
                     edge_runs.append((edge, verts))
             wexp.Next()
+
+        # Also check first edge orientation against second edge if needed
+        if len(edge_runs) >= 2:
+            e0, v0 = edge_runs[0]
+            e1, v1 = edge_runs[1]
+            if v0[-1] != v1[0] and v0[0] == v1[0]:
+                edge_runs[0] = (e0, list(reversed(v0)))
+
         return edge_runs
 
     outer_runs = _walk_wire(outer_wire)
@@ -413,6 +438,96 @@ def _dissolve_coplanar_interior_edges(bm, faces):
 # Stage 2: Structured Quad Strip & 3-Way Corner Generators
 # ---------------------------------------------------------------------------
 
+def _sample_edge_uvs_matching_verts(edge, face, verts):
+    """Samples 2D (u, v) points along `edge` on `face`, aligned with `verts` direction."""
+    count = len(verts)
+    c2d = BRepAdaptor_Curve2d(edge, face)
+    u0 = c2d.FirstParameter()
+    u1 = c2d.LastParameter()
+
+    # Check whether u0 or u1 is closer in 3D to verts[0]
+    surf = BRepAdaptor_Surface(face, True)
+    p2_0 = c2d.Value(u0)
+    p2_1 = c2d.Value(u1)
+    p3_0 = surf.Value(p2_0.X(), p2_0.Y())
+    p3_1 = surf.Value(p2_1.X(), p2_1.Y())
+
+    v0_co = verts[0].co
+    v_last_co = verts[-1].co
+    # Compare relative alignment (scale-invariant using direction if endpoints differ)
+    if v0_co != v_last_co:
+        # Infer scale from ratio or just compare dot product of directions
+        d_vert = v_last_co - v0_co
+        d_surf = Vector((p3_1.X() - p3_0.X(), p3_1.Y() - p3_0.Y(), p3_1.Z() - p3_0.Z()))
+        if d_vert.dot(d_surf) < 0.0:
+            u0, u1 = u1, u0
+    elif edge.Orientation() == TopAbs_REVERSED:
+        u0, u1 = u1, u0
+
+    uvs = []
+    denom = max(1, count - 1)
+    for i in range(count):
+        t = u0 + (u1 - u0) * (i / denom)
+        p2 = c2d.Value(t)
+        uvs.append((p2.X(), p2.Y()))
+    return uvs
+
+
+def _merge_smooth_chains(outer_runs, face):
+    """
+    Merges consecutive edges in a wire that meet smoothly (tangent corner > 150°)
+    into logical sides: returns list of (verts_chain, uvs_chain).
+    This turns 5- or 6-edge split fillets/cylinders back into clean 4-sided strips.
+    """
+    if len(outer_runs) <= 4:
+        sides = []
+        for edge, verts in outer_runs:
+            uvs = _sample_edge_uvs_matching_verts(edge, face, verts)
+            sides.append((list(verts), uvs))
+        return sides
+
+    # Compute tangent direction at start and end of each edge in 3D
+    edge_data = []
+    for edge, verts in outer_runs:
+        uvs = _sample_edge_uvs_matching_verts(edge, face, verts)
+        t_start = (verts[1].co - verts[0].co).normalized()
+        t_end = (verts[-1].co - verts[-2].co).normalized()
+        edge_data.append((list(verts), uvs, t_start, t_end))
+
+    # Find sharp corners (where dot(t_end_prev, t_start_curr) < 0.85, i.e., > ~32° turn)
+    n = len(edge_data)
+    sharp_indices = []
+    for i in range(n):
+        prev_end_t = edge_data[(i - 1) % n][3]
+        curr_start_t = edge_data[i][2]
+        if prev_end_t.dot(curr_start_t) < 0.85:
+            sharp_indices.append(i)
+
+    if len(sharp_indices) != 4:
+        return [(v, uv) for v, uv, _, _ in edge_data]
+
+    sides = []
+    for k in range(4):
+        start_idx = sharp_indices[k]
+        end_idx = sharp_indices[(k + 1) % 4]
+        v_chain = []
+        uv_chain = []
+        idx = start_idx
+        while True:
+            vs, uvs, _, _ = edge_data[idx]
+            if not v_chain:
+                v_chain.extend(vs)
+                uv_chain.extend(uvs)
+            else:
+                v_chain.extend(vs[1:])
+                uv_chain.extend(uvs[1:])
+            idx = (idx + 1) % n
+            if idx == end_idx:
+                break
+        sides.append((v_chain, uv_chain))
+    return sides
+
+
 def _mesh_quad_grid(
     bm, vert_map, face, surf, gprop, outer_runs, cat_slot, cad_idx,
     cad_idx_layer, vert_normals, scale
@@ -420,109 +535,153 @@ def _mesh_quad_grid(
     """
     Generates a structured (cols x rows) quad grid for a 4-sided untrimmed
     curved/fillet face using Coons UV interpolation on `BRepAdaptor_Surface`.
+    Also handles split-edge 4-sided strips and slightly unequal opposite sides.
     Returns True if handled, False to fall back.
     """
-    if len(outer_runs) != 4:
+    sides = _merge_smooth_chains(outer_runs, face)
+    if len(sides) != 4:
         return False
 
-    (e0, v0), (e1, v1), (e2, v2), (e3, v3) = outer_runs
+    (v0, uv0), (v1, uv1), (v2, uv2), (v3, uv3) = sides
 
-    # Opposite edges must have matching vertex counts
-    if len(v0) != len(v2) or len(v1) != len(v3):
+    # Orient opposite sides:
+    # bottom = v0 (0..c0-1), top = reversed(v2) (0..c2-1)
+    # right  = v1 (0..r1-1), left = reversed(v3) (0..r3-1)
+    bottom_v, uv_b = v0, uv0
+    top_v, uv_t = list(reversed(v2)), list(reversed(uv2))
+    right_v, uv_r = v1, uv1
+    left_v, uv_l = list(reversed(v3)), list(reversed(uv3))
+
+    # Case 1: Exact matching opposite counts -> pure structured quad grid!
+    if len(bottom_v) == len(top_v) and len(right_v) == len(left_v):
+        cols = len(bottom_v)
+        rows = len(right_v)
+        if cols < 2 or rows < 2:
+            return False
+
+        c00, c10 = uv_b[0], uv_b[-1]
+        c01, c11 = uv_t[0], uv_t[-1]
+
+        grid = [[None] * cols for _ in range(rows)]
+        grid_uv = [[None] * cols for _ in range(rows)]
+
+        for j in range(rows):
+            t = j / (rows - 1)
+            for i in range(cols):
+                s = i / (cols - 1)
+
+                if j == 0:
+                    v, uv = bottom_v[i], uv_b[i]
+                elif j == rows - 1:
+                    v, uv = top_v[i], uv_t[i]
+                elif i == 0:
+                    v, uv = left_v[j], uv_l[j]
+                elif i == cols - 1:
+                    v, uv = right_v[j], uv_r[j]
+                else:
+                    u_val = (
+                        (1.0 - t) * uv_b[i][0] + t * uv_t[i][0]
+                        + (1.0 - s) * uv_l[j][0] + s * uv_r[j][0]
+                        - (
+                            (1.0 - s) * (1.0 - t) * c00[0]
+                            + s * (1.0 - t) * c10[0]
+                            + (1.0 - s) * t * c01[0]
+                            + s * t * c11[0]
+                        )
+                    )
+                    v_val = (
+                        (1.0 - t) * uv_b[i][1] + t * uv_t[i][1]
+                        + (1.0 - s) * uv_l[j][1] + s * uv_r[j][1]
+                        - (
+                            (1.0 - s) * (1.0 - t) * c00[1]
+                            + s * (1.0 - t) * c10[1]
+                            + (1.0 - s) * t * c01[1]
+                            + s * t * c11[1]
+                        )
+                    )
+                    uv = (u_val, v_val)
+                    v = _get_or_create_vert(bm, vert_map, surf.Value(u_val, v_val), scale)
+
+                grid[j][i] = v
+                grid_uv[j][i] = uv
+
+                n = _surface_normal(gprop, uv[0], uv[1])
+                if n is not None:
+                    vert_normals[(cad_idx, v)] = n
+
+        for j in range(rows - 1):
+            for i in range(cols - 1):
+                q_verts = (grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i])
+                mid_u = 0.25 * (
+                    grid_uv[j][i][0] + grid_uv[j][i + 1][0]
+                    + grid_uv[j + 1][i + 1][0] + grid_uv[j + 1][i][0]
+                )
+                mid_v = 0.25 * (
+                    grid_uv[j][i][1] + grid_uv[j][i + 1][1]
+                    + grid_uv[j + 1][i + 1][1] + grid_uv[j + 1][i][1]
+                )
+                target_n = _surface_normal(gprop, mid_u, mid_v)
+                _make_bm_face(bm, q_verts, cat_slot, cad_idx, cad_idx_layer, target_n)
+
+        return True
+
+    # Case 2: Single-strip ribbon with unequal opposite counts (e.g. tapered fillet or split straight side)
+    if len(right_v) == 2 and len(left_v) == 2:
+        strip_a, uv_a = bottom_v, uv_b
+        strip_b, uv_b2 = top_v, uv_t
+    elif len(bottom_v) == 2 and len(top_v) == 2:
+        strip_a, uv_a = left_v, uv_l
+        strip_b, uv_b2 = right_v, uv_r
+    else:
         return False
 
-    cols = len(v0)
-    rows = len(v1)
-    if cols < 2 or rows < 2:
-        return False
+    for v, uv in zip(strip_a, uv_a):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
+    for v, uv in zip(strip_b, uv_b2):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
 
-    # Orient opposite edges so:
-    # bottom = v0 (0..cols-1), top = reversed(v2) (0..cols-1)
-    # right  = v1 (0..rows-1), left = reversed(v3) (0..rows-1)
-    bottom_v = v0
-    top_v = list(reversed(v2))
-    right_v = v1
-    left_v = list(reversed(v3))
-
-    # Sample matching 2D UV curves
-    uv_b = _sample_edge_uvs(e0, face, cols)
-    uv_r = _sample_edge_uvs(e1, face, rows)
-    uv_t = list(reversed(_sample_edge_uvs(e2, face, cols)))
-    uv_l = list(reversed(_sample_edge_uvs(e3, face, rows)))
-
-    c00 = uv_b[0]
-    c10 = uv_b[-1]
-    c01 = uv_t[0]
-    c11 = uv_t[-1]
-
-    # Build 2D grid of BMVerts and record analytic normals
-    grid = [[None] * cols for _ in range(rows)]
-    grid_uv = [[None] * cols for _ in range(rows)]
-
-    for j in range(rows):
-        t = j / (rows - 1)
-        for i in range(cols):
-            s = i / (cols - 1)
-
-            if j == 0:
-                v = bottom_v[i]
-                uv = uv_b[i]
-            elif j == rows - 1:
-                v = top_v[i]
-                uv = uv_t[i]
-            elif i == 0:
-                v = left_v[j]
-                uv = uv_l[j]
-            elif i == cols - 1:
-                v = right_v[j]
-                uv = uv_r[j]
+    # Zip the two strips cleanly into quads + minimal transition tris
+    ia, ib = 0, 0
+    na, nb = len(strip_a) - 1, len(strip_b) - 1
+    while ia < na or ib < nb:
+        if ia < na and ib < nb:
+            ta_next = (ia + 1) / na
+            tb_next = (ib + 1) / nb
+            if abs(ta_next - tb_next) < 0.35:
+                q = (strip_a[ia], strip_a[ia + 1], strip_b[ib + 1], strip_b[ib])
+                mu = 0.25 * (uv_a[ia][0] + uv_a[ia + 1][0] + uv_b2[ib + 1][0] + uv_b2[ib][0])
+                mv = 0.25 * (uv_a[ia][1] + uv_a[ia + 1][1] + uv_b2[ib + 1][1] + uv_b2[ib][1])
+                _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+                ia += 1
+                ib += 1
+            elif ta_next < tb_next:
+                tri = (strip_a[ia], strip_a[ia + 1], strip_b[ib])
+                mu = (uv_a[ia][0] + uv_a[ia + 1][0] + uv_b2[ib][0]) / 3.0
+                mv = (uv_a[ia][1] + uv_a[ia + 1][1] + uv_b2[ib][1]) / 3.0
+                _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+                ia += 1
             else:
-                # Bilinear Coons patch in (u, v) parameter space
-                u_val = (
-                    (1.0 - t) * uv_b[i][0] + t * uv_t[i][0]
-                    + (1.0 - s) * uv_l[j][0] + s * uv_r[j][0]
-                    - (
-                        (1.0 - s) * (1.0 - t) * c00[0]
-                        + s * (1.0 - t) * c10[0]
-                        + (1.0 - s) * t * c01[0]
-                        + s * t * c11[0]
-                    )
-                )
-                v_val = (
-                    (1.0 - t) * uv_b[i][1] + t * uv_t[i][1]
-                    + (1.0 - s) * uv_l[j][1] + s * uv_r[j][1]
-                    - (
-                        (1.0 - s) * (1.0 - t) * c00[1]
-                        + s * (1.0 - t) * c10[1]
-                        + (1.0 - s) * t * c01[1]
-                        + s * t * c11[1]
-                    )
-                )
-                uv = (u_val, v_val)
-                pnt = surf.Value(u_val, v_val)
-                v = _get_or_create_vert(bm, vert_map, pnt, scale)
-
-            grid[j][i] = v
-            grid_uv[j][i] = uv
-
-            n = _surface_normal(gprop, uv[0], uv[1])
-            if n is not None:
-                vert_normals[(cad_idx, v)] = n
-
-    # Stitch quads
-    for j in range(rows - 1):
-        for i in range(cols - 1):
-            q_verts = (grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i])
-            mid_u = 0.25 * (
-                grid_uv[j][i][0] + grid_uv[j][i + 1][0]
-                + grid_uv[j + 1][i + 1][0] + grid_uv[j + 1][i][0]
-            )
-            mid_v = 0.25 * (
-                grid_uv[j][i][1] + grid_uv[j][i + 1][1]
-                + grid_uv[j + 1][i + 1][1] + grid_uv[j + 1][i][1]
-            )
-            target_n = _surface_normal(gprop, mid_u, mid_v)
-            _make_bm_face(bm, q_verts, cat_slot, cad_idx, cad_idx_layer, target_n)
+                tri = (strip_a[ia], strip_b[ib + 1], strip_b[ib])
+                mu = (uv_a[ia][0] + uv_b2[ib + 1][0] + uv_b2[ib][0]) / 3.0
+                mv = (uv_a[ia][1] + uv_b2[ib + 1][1] + uv_b2[ib][1]) / 3.0
+                _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+                ib += 1
+        elif ia < na:
+            tri = (strip_a[ia], strip_a[ia + 1], strip_b[ib])
+            mu = (uv_a[ia][0] + uv_a[ia + 1][0] + uv_b2[ib][0]) / 3.0
+            mv = (uv_a[ia][1] + uv_a[ia + 1][1] + uv_b2[ib][1]) / 3.0
+            _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+            ia += 1
+        else:
+            tri = (strip_a[ia], strip_b[ib + 1], strip_b[ib])
+            mu = (uv_a[ia][0] + uv_b2[ib + 1][0] + uv_b2[ib][0]) / 3.0
+            mv = (uv_a[ia][1] + uv_b2[ib + 1][1] + uv_b2[ib][1]) / 3.0
+            _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+            ib += 1
 
     return True
 
@@ -759,8 +918,8 @@ def _mesh_trimmed_curved_face(
         bmesh.ops.join_triangles(
             bm,
             faces=created_faces,
-            angle_face_threshold=0.5,
-            angle_shape_threshold=0.7,
+            angle_face_threshold=1.2,
+            angle_shape_threshold=1.2,
         )
 
 
@@ -795,6 +954,84 @@ def get_or_create_materials(use_debug_colors=False):
                 bsdf.inputs["Base Color"].default_value = color
         mats.append(mat)
     return mats
+
+
+def build_cad_preview_mesh(shape, mesh_data, params):
+    """
+    Builds a non-destructive raw CAD preview mesh using OpenCASCADE's built-in
+    tessellation so the user can inspect the untouched STEP part and CAD face
+    classification before clicking Confirm & Retopologize.
+    """
+    classified, _ = classify_shape_with_map(
+        shape, fillet_max_radius=params["fillet_max_radius"]
+    )
+
+    BRepMesh_IncrementalMesh(shape, 0.1, False, 0.5, True)
+
+    bm = bmesh.new()
+    cat_to_slot = {"FLAT": 0, "FILLET": 1, "CURVED": 2}
+    cad_counts = {"FLAT": 0, "FILLET": 0, "CURVED": 0}
+    scale = params["scale_factor"]
+
+    for face, category in classified:
+        cad_counts[category] += 1
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is None:
+            continue
+
+        trsf = loc.Transformation()
+        verts = []
+        for i in range(1, tri.NbNodes() + 1):
+            p = tri.Node(i).Transformed(trsf)
+            verts.append(bm.verts.new((p.X() * scale, p.Y() * scale, p.Z() * scale)))
+
+        is_rev = (face.Orientation() == TopAbs_REVERSED)
+        slot = cat_to_slot[category]
+
+        for i in range(1, tri.NbTriangles() + 1):
+            n1, n2, n3 = tri.Triangle(i).Get()
+            try:
+                f_verts = (
+                    (verts[n1 - 1], verts[n3 - 1], verts[n2 - 1])
+                    if is_rev
+                    else (verts[n1 - 1], verts[n2 - 1], verts[n3 - 1])
+                )
+                bm_face = bm.faces.new(f_verts)
+                bm_face.material_index = slot
+            except ValueError:
+                pass
+
+    bm.verts.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    n_verts = len(bm.verts)
+    n_quads = sum(1 for f in bm.faces if len(f.verts) == 4)
+    n_tris = sum(1 for f in bm.faces if len(f.verts) == 3)
+    n_ngons = sum(1 for f in bm.faces if len(f.verts) > 4)
+    n_non_manifold = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+
+    mesh_data.clear_geometry()
+    bm.to_mesh(mesh_data)
+    bm.free()
+
+    mesh_data.materials.clear()
+    for mat in get_or_create_materials(use_debug_colors=params.get("show_debug_colors", False)):
+        mesh_data.materials.append(mat)
+
+    mesh_data.update()
+
+    return {
+        "cad_flat": cad_counts["FLAT"],
+        "cad_fillet": cad_counts["FILLET"],
+        "cad_curved": cad_counts["CURVED"],
+        "verts": n_verts,
+        "quads": n_quads,
+        "tris": n_tris,
+        "ngons": n_ngons,
+        "non_manifold": n_non_manifold,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -843,7 +1080,7 @@ def build_retopo_mesh(shape, mesh_data, params):
             surf = BRepAdaptor_Surface(face, True)
             handled = False
             if not inner_runs:
-                if len(outer_runs) == 4:
+                if len(outer_runs) >= 4:
                     handled = _mesh_quad_grid(
                         bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
                         cad_idx, cad_idx_layer, vert_normals, scale,

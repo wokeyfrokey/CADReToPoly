@@ -9,44 +9,65 @@ from bpy.props import (
 )
 
 
-def _on_retopo_setting_update(self, context):
-    """Live re-mesh callback when a retopology slider changes."""
-    if not self.live_update:
-        return
-    if context is None or context.mode != 'OBJECT':
+def _on_live_preview_update(self, context):
+    """Live-updates the non-destructive retopo preview object when sliders change."""
+    if context is None or self.is_confirmed:
         return
     from . import mesher
-    if mesher.get_cached_shape() is not None:
+
+    shape = mesher.get_cached_shape()
+    if shape is None:
+        return
+
+    preview_obj = bpy.data.objects.get(mesher.get_preview_object_name())
+    if preview_obj is None or preview_obj.type != 'MESH' or preview_obj.data is None:
+        return
+
+    # If user is in Edit Mode while dragging a slider, switch briefly to Object Mode
+    was_edit = (context.mode == 'EDIT_MESH')
+    if was_edit:
         try:
-            bpy.ops.cadretopoly.remesh()
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except Exception:
+            return
+
+    stats = mesher.build_retopo_mesh(shape, preview_obj.data, self.to_mesher_params())
+    self.store_stats(stats)
+
+    if was_edit:
+        try:
+            bpy.ops.object.mode_set(mode='EDIT')
         except Exception:
             pass
 
 
 def _on_debug_colors_update(self, context):
-    """Instantly swaps between clean CAD material and Blue/Red/Green debug materials."""
+    """Non-destructively swaps display materials on preview & active objects."""
     if context is None:
         return
     from . import mesher
 
-    obj = None
-    cached_name = mesher.get_cached_object_name()
-    if cached_name:
-        obj = bpy.data.objects.get(cached_name)
-    if obj is None:
-        obj = context.active_object
-    if obj is None or obj.type != 'MESH' or obj.data is None:
-        return
-
     mats = mesher.get_or_create_materials(use_debug_colors=self.show_debug_colors)
-    mesh = obj.data
-    if len(mesh.materials) == 3:
-        for i, m in enumerate(mats):
-            mesh.materials[i] = m
-    else:
-        mesh.materials.clear()
-        for m in mats:
-            mesh.materials.append(m)
+    targets = []
+
+    for name in (mesher.get_preview_object_name(), mesher.get_retopo_object_name()):
+        if name:
+            obj = bpy.data.objects.get(name)
+            if obj is not None and obj.type == 'MESH' and obj.data is not None:
+                targets.append(obj)
+
+    if not targets and context.active_object and context.active_object.type == 'MESH':
+        targets.append(context.active_object)
+
+    for obj in targets:
+        mesh = obj.data
+        if len(mesh.materials) == 3:
+            for i, m in enumerate(mats):
+                mesh.materials[i] = m
+        else:
+            mesh.materials.clear()
+            for m in mats:
+                mesh.materials.append(m)
 
 
 class CADReToPolySettings(bpy.types.PropertyGroup):
@@ -59,14 +80,14 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         default=3,
         min=1,
         max=16,
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
     fillet_proportional: BoolProperty(
         name="Proportional Fillets",
         description="Scale fillet segments proportionally by fillet radius and arc angle",
         default=True,
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
     fillet_max_radius: FloatProperty(
@@ -75,7 +96,7 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         default=10.0,
         min=0.1,
         max=500.0,
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
     # --- Non-Fillet / General Curve Controls ---
@@ -85,7 +106,7 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         default=24,
         min=4,
         max=128,
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
     # --- Flat Faces, Normals & Scale ---
@@ -98,14 +119,14 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
             ('PLANAR_TRI', "Planar Tris", "Triangulate planar faces"),
         ],
         default='NGON',
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
     transfer_normals: BoolProperty(
         name="Transfer CAD Normals",
         description="Write exact analytic OCCT surface normals into Blender Custom Split Normals",
         default=True,
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
     scale_factor: FloatProperty(
@@ -115,16 +136,10 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         min=0.0001,
         max=10.0,
         precision=4,
-        update=_on_retopo_setting_update,
+        update=_on_live_preview_update,
     )
 
-    # --- Workflow & Display ---
-    live_update: BoolProperty(
-        name="Live Update",
-        description="Automatically re-mesh from cached CAD shape when sliders change",
-        default=True,
-    )
-
+    # --- Display ---
     show_debug_colors: BoolProperty(
         name="CAD Classification Colors",
         description="Color-code faces: Blue = Flat, Red = Fillet, Green = Curved",
@@ -132,8 +147,9 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         update=_on_debug_colors_update,
     )
 
-    # --- Read-only Inspector Stats ---
+    # --- Session State & Inspector Stats ---
     cached_filepath: StringProperty(name="Loaded STEP", default="")
+    is_confirmed: BoolProperty(name="Confirmed / Baked", default=False)
     stat_cad_flat: IntProperty(name="CAD Flat Faces", default=0)
     stat_cad_fillet: IntProperty(name="CAD Fillet Faces", default=0)
     stat_cad_curved: IntProperty(name="CAD Curved Faces", default=0)

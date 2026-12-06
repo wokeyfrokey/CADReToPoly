@@ -8,9 +8,10 @@ from . import mesher
 
 
 class CADRETOPOLY_OT_import_step(bpy.types.Operator, ImportHelper):
-    """Controller: import a .STEP file and run Math-to-Quad retopology."""
+    """Controller: import a .STEP file into memory and open a live non-destructive retopo preview."""
     bl_idname = "cadretopoly.import_step"
-    bl_label = "Import STEP (Retopo)"
+    bl_label = "Import STEP"
+    bl_description = "Load a .STEP file as a live non-destructive retopo preview until you Confirm & Bake"
     bl_options = {'REGISTER', 'UNDO'}
 
     filename_ext = ".step"
@@ -34,70 +35,118 @@ class CADRETOPOLY_OT_import_step(bpy.types.Operator, ImportHelper):
         props = context.scene.cadretopoly
         base_name = os.path.splitext(os.path.basename(self.filepath))[0] or "CADReToPoly"
 
-        mesh = bpy.data.meshes.new(f"{base_name}_Mesh")
-        stats = mesher.build_retopo_mesh(shape, mesh, props.to_mesher_params())
-
-        obj = bpy.data.objects.new(base_name, mesh)
-        context.collection.objects.link(obj)
-
-        # Select and make active
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Build live non-destructive Math-to-Quad preview
+        mesh = bpy.data.meshes.new(f"{base_name}_LivePreview_Mesh")
+        stats = mesher.build_retopo_mesh(shape, mesh, props.to_mesher_params())
+
+        obj = bpy.data.objects.new(f"{base_name}_LivePreview", mesh)
+        context.collection.objects.link(obj)
+
         bpy.ops.object.select_all(action='DESELECT')
         obj.select_set(True)
         context.view_layer.objects.active = obj
 
-        # Cache shape in memory for live slider updates
-        mesher.set_cached_shape(shape, self.filepath, obj.name)
+        # Cache untouched B-Rep in memory and enter Live Preview state
+        mesher.set_cached_shape(shape, self.filepath, preview_object_name=obj.name, retopo_object_name="")
         props.cached_filepath = os.path.basename(self.filepath)
+        props.is_confirmed = False
         props.store_stats(stats)
 
         msg = (
-            f"Retopo complete — Quads: {stats['quads']}, "
-            f"N-gons: {stats['ngons']}, Tris: {stats['tris']}, "
-            f"Open Edges: {stats['non_manifold']}"
+            f"Live Preview ready — Quads: {stats['quads']}, N-gons: {stats['ngons']}, "
+            f"Tris: {stats['tris']}. Adjust sliders, then click Confirm Retopologize."
         )
         print(f"[CADReToPoly] {msg}")
         self.report({'INFO'}, msg)
         return {'FINISHED'}
 
 
-class CADRETOPOLY_OT_remesh(bpy.types.Operator):
-    """Controller: rebuild the mesh from the cached OCCT shape in memory."""
-    bl_idname = "cadretopoly.remesh"
-    bl_label = "Rebuild Mesh"
-    bl_description = "Re-run Math-to-Quad retopology using the in-memory cached STEP shape"
+class CADRETOPOLY_OT_confirm_retopo(bpy.types.Operator):
+    """Controller: finalize/bake the live preview into a permanent standalone Blender mesh."""
+    bl_idname = "cadretopoly.confirm_retopo"
+    bl_label = "Confirm Retopologize"
+    bl_description = "Finalize the live preview into a permanent mesh (detaches from live slider updates)"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return mesher.get_cached_shape() is not None
+        props = context.scene.cadretopoly
+        return mesher.get_cached_shape() is not None and not props.is_confirmed
 
     def execute(self, context):
         shape = mesher.get_cached_shape()
         if shape is None:
-            self.report({'WARNING'}, "No cached STEP shape in memory. Import a STEP file first.")
+            self.report({'WARNING'}, "No CAD shape loaded.")
             return {'CANCELLED'}
 
         props = context.scene.cadretopoly
-
-        # Reuse cached object if it still exists; otherwise recreate it
-        obj = bpy.data.objects.get(mesher.get_cached_object_name())
-        if obj is None or obj.type != 'MESH' or obj.data is None:
-            base_name = os.path.splitext(os.path.basename(mesher.get_cached_filepath()))[0] or "CADReToPoly"
-            mesh = bpy.data.meshes.new(f"{base_name}_Mesh")
-            obj = bpy.data.objects.new(base_name, mesh)
-            context.collection.objects.link(obj)
-            mesher.set_cached_object_name(obj.name)
+        base_name = os.path.splitext(os.path.basename(mesher.get_cached_filepath()))[0] or "CADReToPoly"
 
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        stats = mesher.build_retopo_mesh(shape, obj.data, props.to_mesher_params())
+        preview_obj = bpy.data.objects.get(mesher.get_preview_object_name())
+        if preview_obj is not None and preview_obj.type == 'MESH' and preview_obj.data is not None:
+            # Finalize preview in-place by renaming and detaching from live preview
+            preview_obj.name = f"{base_name}_Retopo"
+            preview_obj.data.name = f"{base_name}_Retopo_Mesh"
+            retopo_obj = preview_obj
+        else:
+            mesh = bpy.data.meshes.new(f"{base_name}_Retopo_Mesh")
+            stats = mesher.build_retopo_mesh(shape, mesh, props.to_mesher_params())
+            props.store_stats(stats)
+            retopo_obj = bpy.data.objects.new(f"{base_name}_Retopo", mesh)
+            context.collection.objects.link(retopo_obj)
+
+        mesher.set_preview_object_name("")
+        mesher.set_retopo_object_name(retopo_obj.name)
+        props.is_confirmed = True
+
+        bpy.ops.object.select_all(action='DESELECT')
+        retopo_obj.select_set(True)
+        context.view_layer.objects.active = retopo_obj
+
+        self.report({'INFO'}, f"Confirmed & finalized '{retopo_obj.name}'.")
+        return {'FINISHED'}
+
+
+class CADRETOPOLY_OT_new_preview(bpy.types.Operator):
+    """Controller: start a fresh live preview from the in-memory cached CAD shape."""
+    bl_idname = "cadretopoly.new_preview"
+    bl_label = "New Live Preview from Cached CAD"
+    bl_description = "Spawn a new live preview from the untouched CAD shape in memory without re-importing"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        props = context.scene.cadretopoly
+        return mesher.get_cached_shape() is not None and props.is_confirmed
+
+    def execute(self, context):
+        shape = mesher.get_cached_shape()
+        props = context.scene.cadretopoly
+        base_name = os.path.splitext(os.path.basename(mesher.get_cached_filepath()))[0] or "CADReToPoly"
+
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        mesh = bpy.data.meshes.new(f"{base_name}_LivePreview_Mesh")
+        stats = mesher.build_retopo_mesh(shape, mesh, props.to_mesher_params())
+        obj = bpy.data.objects.new(f"{base_name}_LivePreview", mesh)
+        context.collection.objects.link(obj)
+
+        mesher.set_preview_object_name(obj.name)
+        props.is_confirmed = False
         props.store_stats(stats)
 
-        context.view_layer.objects.active = obj
+        bpy.ops.object.select_all(action='DESELECT')
         obj.select_set(True)
+        context.view_layer.objects.active = obj
+
+        self.report({'INFO'}, "Started new live preview from cached CAD.")
         return {'FINISHED'}
 
 
@@ -136,7 +185,6 @@ class CADRETOPOLY_OT_select_by_type(bpy.types.Operator):
         bm.edges.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
 
-        # Deselect everything
         for v in bm.verts:
             v.select = False
         for e in bm.edges:
@@ -219,7 +267,8 @@ class CADRETOPOLY_OT_toggle_split_normals(bpy.types.Operator):
 
 classes = (
     CADRETOPOLY_OT_import_step,
-    CADRETOPOLY_OT_remesh,
+    CADRETOPOLY_OT_confirm_retopo,
+    CADRETOPOLY_OT_new_preview,
     CADRETOPOLY_OT_select_by_type,
     CADRETOPOLY_OT_toggle_wireframe,
     CADRETOPOLY_OT_toggle_split_normals,

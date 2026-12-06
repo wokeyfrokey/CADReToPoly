@@ -14,23 +14,22 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         layout = self.layout
         props = context.scene.cadretopoly
         has_cache = mesher.get_cached_shape() is not None
+        in_live_preview = has_cache and not props.is_confirmed
 
-        # --- Section 1: Import & Rebuild ---
+        # --- Section 1: CAD Import ---
         box = layout.box()
-        box.label(text="CAD Import", icon='IMPORT')
+        box.label(text="1. CAD Import", icon='IMPORT')
         box.operator("cadretopoly.import_step", text="Import STEP", icon='FILE_3D')
 
-        row = box.row(align=True)
-        row.enabled = has_cache
-        row.operator("cadretopoly.remesh", text="Rebuild Mesh", icon='FILE_REFRESH')
-        row.prop(props, "live_update", text="Live", toggle=True)
-
         if has_cache and props.cached_filepath:
-            box.label(text=f"Loaded: {props.cached_filepath}", icon='CHECKMARK')
+            if in_live_preview:
+                box.label(text=f"Live Preview: {props.cached_filepath}", icon='REC')
+            else:
+                box.label(text=f"Confirmed: {props.cached_filepath}", icon='CHECKMARK')
 
-        # --- Section 2: Retopo Controls ---
+        # --- Section 2: Live Retopo Controls & Confirm ---
         box = layout.box()
-        box.label(text="Retopo Resolution", icon='MOD_REMESH')
+        box.label(text="2. Retopo Resolution (Live)", icon='MOD_REMESH')
 
         col = box.column(align=True)
         col.label(text="Fillets:")
@@ -50,11 +49,21 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         col.prop(props, "transfer_normals")
         col.prop(props, "scale_factor")
 
+        box.separator(factor=0.6)
+        action_row = box.row()
+        action_row.scale_y = 1.4
+        if in_live_preview:
+            action_row.operator("cadretopoly.confirm_retopo", text="Confirm Retopologize", icon='CHECKMARK')
+        elif has_cache:
+            action_row.operator("cadretopoly.new_preview", text="New Live Preview", icon='FILE_REFRESH')
+        else:
+            action_row.enabled = False
+            action_row.operator("cadretopoly.confirm_retopo", text="Confirm Retopologize", icon='CHECKMARK')
+
         # --- Section 3: Inspector Tools ---
         box = layout.box()
-        box.label(text="Inspector", icon='VIEWZOOM')
+        box.label(text="3. Inspector", icon='VIEWZOOM')
 
-        # Viewport display toggles
         obj = context.active_object
         wire_on = (obj is not None and obj.type == 'MESH' and obj.show_wire)
         normals_on = (
@@ -76,9 +85,8 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
             icon='NORMALS_VERTEX_FACE',
             depress=normals_on,
         )
-        box.prop(props, "show_debug_colors", toggle=True, icon='COLOR')
+        box.prop(props, "show_debug_colors", text="CAD Colors", toggle=True, icon='COLOR')
 
-        # Stats summary
         if has_cache or props.stat_verts > 0:
             sub = box.box()
             sub.label(
@@ -93,7 +101,6 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
                 icon=open_icon,
             )
 
-        # Quick Edit-Mode Selection Inspectors
         col = box.column(align=True)
         col.label(text="Select by CAD Class:")
         row = col.row(align=True)
