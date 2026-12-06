@@ -47,6 +47,7 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         col.label(text="Surfaces & Normals:")
         col.prop(props, "flat_face_mode", text="")
         if props.flat_face_mode in ('TOPOLOGY_QUAD', 'PLANAR_QUAD'):
+            col.prop(props, "balance_flat_loops")
             col.prop(props, "enable_stepdown")
             col.prop(props, "relax_iterations")
         col.prop(props, "hole_collar")

@@ -130,6 +130,13 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         update=_on_live_preview_update,
     )
 
+    balance_flat_loops: BoolProperty(
+        name="Balance Outer Loops",
+        description="Subdivide straight outer edges around holed flat faces and propagate continuous quad loops across adjacent prism walls",
+        default=True,
+        update=_on_live_preview_update,
+    )
+
     relax_iterations: IntProperty(
         name="Quad Relaxation",
         description="Planar Laplacian relaxation passes to equalize quad sizes and aspect ratios",
@@ -209,6 +216,7 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
             "curve_resolution": self.curve_resolution,
             "flat_face_mode": self.flat_face_mode,
             "enable_stepdown": self.enable_stepdown,
+            "balance_flat_loops": self.balance_flat_loops,
             "relax_iterations": self.relax_iterations,
             "hole_collar": self.hole_collar,
             "hole_collar_width": self.hole_collar_width,

@@ -356,7 +356,10 @@ def _sample_all_edges(bm, vert_map, classified, edge_face_buckets, params):
                 return eid
         return -1
 
-    # Pass 2: Union-Find opposite edges on all untrimmed 4-sided FILLET / CURVED faces
+    # Pass 2: Union-Find opposite edges on:
+    #   (a) all untrimmed 4-sided FILLET / CURVED faces (quad-strip sync), AND
+    #   (b) all untrimmed 4-sided FLAT faces where BOTH opposite edges are straight
+    #       lines (so outer loop subdivisions propagate cleanly around rectangular prisms!).
     n_edges = len(edge_records)
     parent = list(range(n_edges))
 
@@ -371,39 +374,85 @@ def _sample_all_edges(bm, vert_map, classified, edge_face_buckets, params):
         if ra != rb:
             parent[rb] = ra
 
+    balance_flat_loops = (
+        bool(params.get("balance_flat_loops", True))
+        and params.get("flat_face_mode") in ("TOPOLOGY_QUAD", "PLANAR_QUAD")
+    )
+
+    # First collect 4-sided untrimmed faces and flat faces with inner holes
     for face, category in classified:
-        if category == "FLAT":
-            continue
         outer_wire = BRepTools.OuterWire_s(face)
-        # Skip faces with inner wires (holes)
-        has_inner = False
+        inner_wires = []
         exp_w = TopExp_Explorer(face, TopAbs_WIRE)
         while exp_w.More():
             w = _to_wire(exp_w.Current())
             if not w.IsSame(outer_wire):
-                has_inner = True
-                break
+                inner_wires.append(w)
             exp_w.Next()
-        if has_inner:
-            continue
 
-        eids = []
-        wexp = BRepTools_WireExplorer(outer_wire, face)
-        while wexp.More():
-            e = _to_edge(wexp.Current())
-            if not BRep_Tool.Degenerated_s(e):
-                eid = _find_edge_id(e)
-                if eid >= 0:
-                    eids.append(eid)
-            wexp.Next()
+        def _wire_eids(wire):
+            res = []
+            wexp = BRepTools_WireExplorer(wire, face)
+            while wexp.More():
+                e = _to_edge(wexp.Current())
+                if not BRep_Tool.Degenerated_s(e):
+                    eid = _find_edge_id(e)
+                    if eid >= 0:
+                        res.append(eid)
+                wexp.Next()
+            return res
 
-        if len(eids) == 4:
-            # Pair opposite edges: (0, 2) and (1, 3)
-            # Only lock curve-to-curve or line-to-line (or propagate curve count if mixed)
-            if eids[0] != eids[2]:
-                _uf_union(eids[0], eids[2])
-            if eids[1] != eids[3]:
-                _uf_union(eids[1], eids[3])
+        outer_eids = _wire_eids(outer_wire)
+
+        if category != "FLAT":
+            if not inner_wires and len(outer_eids) == 4:
+                if outer_eids[0] != outer_eids[2]:
+                    _uf_union(outer_eids[0], outer_eids[2])
+                if outer_eids[1] != outer_eids[3]:
+                    _uf_union(outer_eids[1], outer_eids[3])
+        elif balance_flat_loops:
+            # Propagate line-to-line opposite edges on 4-sided flat faces (prism walls & base)
+            if len(outer_eids) == 4:
+                if outer_eids[0] != outer_eids[2] and edge_records[outer_eids[0]][3] and edge_records[outer_eids[2]][3]:
+                    _uf_union(outer_eids[0], outer_eids[2])
+                if outer_eids[1] != outer_eids[3] and edge_records[outer_eids[1]][3] and edge_records[outer_eids[3]][3]:
+                    _uf_union(outer_eids[1], outer_eids[3])
+
+            # Balance outer straight edges of flat faces that contain inner extrusions/holes
+            if inner_wires and outer_eids:
+                hole_segs = 0
+                for iw in inner_wires:
+                    for heid in _wire_eids(iw):
+                        hole_segs += edge_records[heid][2]
+                cur_outer_segs = sum(edge_records[eid][2] for eid in outer_eids)
+                line_eids = [eid for eid in outer_eids if edge_records[eid][3]]
+
+                if hole_segs > cur_outer_segs and line_eids:
+                    # Target outer edge count to match inner extrusion density (capped at 6 segs/edge)
+                    if len(outer_eids) == 4 and len(line_eids) == 4:
+                        # On a 4-sided straight outer boundary, keep opposite sides equal:
+                        # 2*(s0 + s1) ~= hole_segs (rounded to nearest even >= 4)
+                        half_target = max(2, min(12, round(hole_segs / 2.0)))
+                        # Weight s0 vs s1 by 3D edge lengths
+                        def _edge_len(eid):
+                            c = BRepAdaptor_Curve(edge_records[eid][1])
+                            p0 = c.Value(c.FirstParameter())
+                            p1 = c.Value(c.LastParameter())
+                            return p0.Distance(p1)
+
+                        l0 = max(1e-6, _edge_len(outer_eids[0]))
+                        l1 = max(1e-6, _edge_len(outer_eids[1]))
+                        s0 = max(1, min(6, round(half_target * l0 / (l0 + l1))))
+                        s1 = max(1, min(6, half_target - s0))
+                        edge_records[outer_eids[0]][2] = max(edge_records[outer_eids[0]][2], s0)
+                        edge_records[outer_eids[2]][2] = max(edge_records[outer_eids[2]][2], s0)
+                        edge_records[outer_eids[1]][2] = max(edge_records[outer_eids[1]][2], s1)
+                        edge_records[outer_eids[3]][2] = max(edge_records[outer_eids[3]][2], s1)
+                    else:
+                        # General M-sided outer boundary: distribute extra segments across straight edges
+                        per_line = max(1, min(6, round(hole_segs / max(1, len(line_eids)))))
+                        for eid in line_eids:
+                            edge_records[eid][2] = max(edge_records[eid][2], per_line)
 
     # Compute unified max segment count per equivalence class
     group_max = {}
@@ -1508,6 +1557,26 @@ def _mesh_flat_face(
 
     # --- Case 1: Flat face WITHOUT inner holes ---
     if not inner_runs:
+        # Check for a 4-sided subdivided planar quad grid (e.g. prism side walls / base
+        # carrying balanced edge loops from a holed flat face: 4|2|4|2 or 4|3|4|3)
+        if flat_face_mode in ("TOPOLOGY_QUAD", "PLANAR_QUAD") and len(outer_runs) == 4:
+            (_e0, v0), (_e1, v1), (_e2, v2), (_e3, v3) = outer_runs
+            if len(v0) == len(v2) and len(v1) == len(v3) and (len(v0) > 2 or len(v1) > 2):
+                surf = BRepAdaptor_Surface(face, True)
+                handled = _mesh_quad_grid(
+                    bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
+                    cad_idx, cad_idx_layer, vert_normals, scale,
+                )
+                if handled:
+                    return {
+                        "topo_strategy": "planar_quad_grid",
+                        "topo_attempted": "planar_quad_grid",
+                        "topo_rejections": "",
+                        "mean_quad_aspect": "",
+                        "max_quad_aspect": "",
+                        "poles_3_5_6p": "0/0/0",
+                    }
+
         # Check for boundary-touching dense extrusion (e.g. 13|2|2|2) in Topology Quad mode
         if flat_face_mode == "TOPOLOGY_QUAD" and enable_stepdown and len(outer_runs) == 4:
             surf = BRepAdaptor_Surface(face, True)

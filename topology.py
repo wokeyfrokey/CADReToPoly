@@ -755,11 +755,12 @@ def bridge_ring_to_outer_polygon(patch, inner_r, outer_idx):
                 cost_mat[k][i] = _v2_len_sq(_v2_sub(out_pts[k], in_pts[i]))
 
     # Dynamic Programming over cyclic starting anchor `a0` for arbitrary M >= 3
-    # Limit start candidates to top-5 visible anchors for outer corner 0 for speed
-    start_cands = sorted(
+    # Limit start candidates to top-6 visible anchors (or all anchors for exact 1-to-1 match)
+    vis_cands = sorted(
         [i for i in range(n_in) if cost_mat[0][i] < INF * 0.5],
         key=lambda i: cost_mat[0][i],
-    )[:6]
+    )
+    start_cands = vis_cands if n_in == m_out else vis_cands[:6]
     if not start_cands:
         return False
 
