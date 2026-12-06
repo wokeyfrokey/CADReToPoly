@@ -1,4 +1,7 @@
+import csv
+import datetime
 import math
+import os
 import bpy
 import bmesh
 from mathutils import Vector
@@ -36,6 +39,7 @@ _SHAPE_CACHE = {
     "filepath": "",
     "preview_object_name": "",
     "retopo_object_name": "",
+    "last_stats": None,
 }
 
 
@@ -68,6 +72,74 @@ def get_retopo_object_name():
 
 def set_retopo_object_name(name):
     _SHAPE_CACHE["retopo_object_name"] = name
+
+
+def get_last_stats():
+    return _SHAPE_CACHE["last_stats"]
+
+
+def write_debug_csv(out_path, step_filepath, params, stats):
+    """
+    Writes a structured per-face diagnostic CSV to `out_path` containing global
+    settings, summary stats, and per-B-Rep-face surface types, edge counts,
+    mesher paths, and polygon counts.
+    """
+    with open(out_path, "w", newline="", encoding="utf-8") as f_handle:
+        writer = csv.writer(f_handle)
+        writer.writerow(["# CADReToPoly Debug Report"])
+        writer.writerow(["timestamp", datetime.datetime.now().isoformat(timespec="seconds")])
+        writer.writerow(["step_file", step_filepath])
+        writer.writerow([])
+
+        writer.writerow(["# Settings"])
+        for k, v in params.items():
+            writer.writerow([k, v])
+        writer.writerow([])
+
+        writer.writerow(["# Summary"])
+        for k in (
+            "cad_flat", "cad_fillet", "cad_curved",
+            "verts", "quads", "tris", "ngons", "non_manifold",
+        ):
+            writer.writerow([k, stats.get(k, 0)])
+        path_counts = stats.get("path_counts", {})
+        for pk, pv in path_counts.items():
+            writer.writerow([f"path_{pk}", pv])
+        writer.writerow([])
+
+        writer.writerow(["# Per-CAD-Face Breakdown"])
+        writer.writerow([
+            "cad_face_idx",
+            "category",
+            "surface_type",
+            "radius_mm",
+            "major_radius_mm",
+            "outer_edge_count",
+            "outer_edge_verts",
+            "inner_wire_count",
+            "mesher_path",
+            "out_quads",
+            "out_tris",
+            "out_ngons",
+        ])
+        for rec in stats.get("face_reports", []):
+            writer.writerow([
+                rec["cad_face_idx"],
+                rec["category"],
+                rec["surface_type"],
+                rec["radius_mm"],
+                rec["major_radius_mm"],
+                rec["outer_edge_count"],
+                rec["outer_edge_verts"],
+                rec["inner_wire_count"],
+                rec["mesher_path"],
+                rec["out_quads"],
+                rec["out_tris"],
+                rec["out_ngons"],
+            ])
+
+    print(f"[CADReToPoly] Debug CSV written: {out_path}")
+    return out_path
 
 
 # ---------------------------------------------------------------------------
@@ -106,22 +178,36 @@ def _is_fillet_cross_section_arc(edge, curve, adj_faces_with_cat):
     """
     Returns (True, fillet_radius) if `edge` is a cross-section arc of an
     adjacent FILLET face (as opposed to a longitudinal sweep circle).
+    Full 360° circles are never fillet cross-sections.
     """
     if curve.GetType() != GeomAbs_Circle:
         return False, 0.0
 
-    edge_r = curve.Circle().Radius()
+    span = abs(curve.LastParameter() - curve.FirstParameter())
+    if span >= (2.0 * math.pi - 1e-3):
+        return False, 0.0
+
+    circle = curve.Circle()
+    edge_r = circle.Radius()
+    edge_axis = circle.Axis().Direction()
+
     for face, cat in adj_faces_with_cat:
         if cat != "FILLET":
             continue
         surf = BRepAdaptor_Surface(face, True)
         stype = surf.GetType()
         if stype == GeomAbs_Cylinder:
-            if abs(edge_r - surf.Cylinder().Radius()) <= max(0.05 * edge_r, 0.05):
+            cyl = surf.Cylinder()
+            cyl_axis = cyl.Axis().Direction()
+            # Cross-section arc of a cylindrical fillet is coaxial with the cylinder
+            if abs(edge_axis.Dot(cyl_axis)) > 0.85 and abs(edge_r - cyl.Radius()) <= max(0.05 * edge_r, 0.05):
                 return True, edge_r
         elif stype == GeomAbs_Torus:
-            r_min = surf.Torus().MinorRadius()
-            if abs(edge_r - r_min) <= max(0.05 * r_min, 0.05):
+            tor = surf.Torus()
+            tor_axis = tor.Axis().Direction()
+            # On a torus, sweep circles are coaxial with tor_axis (dot ~ 1);
+            # cross-section fillet arcs are perpendicular to tor_axis (dot ~ 0)!
+            if abs(edge_axis.Dot(tor_axis)) < 0.25 and abs(edge_r - tor.MinorRadius()) <= max(0.05 * tor.MinorRadius(), 0.05):
                 return True, edge_r
         elif stype == GeomAbs_Sphere:
             r_sph = surf.Sphere().Radius()
@@ -208,44 +294,132 @@ def _compute_edge_segments(edge, adj_faces_with_cat, params):
 
 def _sample_all_edges(bm, vert_map, classified, edge_face_buckets, params):
     """
-    Samples every unique B-Rep edge once in forward parameter order and returns
-    a lookup structure: bucket_key -> list of (edge, [BMVert, ...]).
+    Two-pass watertight edge sampler:
+      1. Compute initial segment count for every unique B-Rep edge.
+      2. Globally synchronize opposite edge counts across all 4-sided FILLET/CURVED
+         patches (Union-Find) so quad-strip chains never mismatch (e.g. 24 vs 23).
+      3. Sample vertices once per edge into the shared lookup table.
     """
     scale = params["scale_factor"]
 
-    # Map each face (via list search per bucket) to its category
     def _face_cat(face):
         for f, cat in classified:
             if f.IsSame(face):
                 return cat
         return "CURVED"
 
-    sampled_buckets = {}
+    # Flatten all valid unique edges with integer IDs for Union-Find
+    edge_records = []  # list of [key, edge, n_segs, is_line]
+    key_to_ids = {}
 
     for key, entries in edge_face_buckets.items():
-        sampled_list = []
+        id_list = []
         for edge, adj_faces in entries:
             if BRep_Tool.Degenerated_s(edge):
                 continue
             try:
                 curve = BRepAdaptor_Curve(edge)
-                u0 = curve.FirstParameter()
-                u1 = curve.LastParameter()
+                _ = curve.FirstParameter()
+                _ = curve.LastParameter()
             except Exception:
                 continue
 
             adj_with_cat = [(f, _face_cat(f)) for f in adj_faces]
             n_segs = _compute_edge_segments(edge, adj_with_cat, params)
+            is_line = (curve.GetType() == GeomAbs_Line)
 
-            verts = []
-            for i in range(n_segs + 1):
-                u = u0 + (u1 - u0) * (i / n_segs)
-                pnt = curve.Value(u)
-                verts.append(_get_or_create_vert(bm, vert_map, pnt, scale))
+            eid = len(edge_records)
+            edge_records.append([key, edge, n_segs, is_line])
+            id_list.append((edge, eid))
+        if id_list:
+            key_to_ids[key] = id_list
 
-            sampled_list.append((edge, verts))
-        if sampled_list:
-            sampled_buckets[key] = sampled_list
+    def _find_edge_id(edge):
+        k = _edge_midpoint_key(edge)
+        if k is None or k not in key_to_ids:
+            return -1
+        for existing_edge, eid in key_to_ids[k]:
+            if existing_edge.IsSame(edge):
+                return eid
+        return -1
+
+    # Pass 2: Union-Find opposite edges on all untrimmed 4-sided FILLET / CURVED faces
+    n_edges = len(edge_records)
+    parent = list(range(n_edges))
+
+    def _uf_find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _uf_union(a, b):
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for face, category in classified:
+        if category == "FLAT":
+            continue
+        outer_wire = BRepTools.OuterWire_s(face)
+        # Skip faces with inner wires (holes)
+        has_inner = False
+        exp_w = TopExp_Explorer(face, TopAbs_WIRE)
+        while exp_w.More():
+            w = _to_wire(exp_w.Current())
+            if not w.IsSame(outer_wire):
+                has_inner = True
+                break
+            exp_w.Next()
+        if has_inner:
+            continue
+
+        eids = []
+        wexp = BRepTools_WireExplorer(outer_wire, face)
+        while wexp.More():
+            e = _to_edge(wexp.Current())
+            if not BRep_Tool.Degenerated_s(e):
+                eid = _find_edge_id(e)
+                if eid >= 0:
+                    eids.append(eid)
+            wexp.Next()
+
+        if len(eids) == 4:
+            # Pair opposite edges: (0, 2) and (1, 3)
+            # Only lock curve-to-curve or line-to-line (or propagate curve count if mixed)
+            if eids[0] != eids[2]:
+                _uf_union(eids[0], eids[2])
+            if eids[1] != eids[3]:
+                _uf_union(eids[1], eids[3])
+
+    # Compute unified max segment count per equivalence class
+    group_max = {}
+    for eid in range(n_edges):
+        root = _uf_find(eid)
+        segs = edge_records[eid][2]
+        if root not in group_max or segs > group_max[root]:
+            group_max[root] = segs
+
+    for eid in range(n_edges):
+        edge_records[eid][2] = group_max[_uf_find(eid)]
+
+    # Pass 3: Sample vertices using the globally synchronized segment counts
+    sampled_buckets = {}
+    for key, edge, n_segs, _is_line in edge_records:
+        try:
+            curve = BRepAdaptor_Curve(edge)
+            u0 = curve.FirstParameter()
+            u1 = curve.LastParameter()
+        except Exception:
+            continue
+
+        verts = []
+        for i in range(n_segs + 1):
+            u = u0 + (u1 - u0) * (i / n_segs)
+            pnt = curve.Value(u)
+            verts.append(_get_or_create_vert(bm, vert_map, pnt, scale))
+
+        sampled_buckets.setdefault(key, []).append((edge, verts))
 
     return sampled_buckets
 
@@ -408,30 +582,28 @@ def _dissolve_coplanar_interior_edges(bm, faces):
             if len(e.link_faces) == 2 and e.link_faces[0] in face_set and e.link_faces[1] in face_set:
                 interior_edges.append(e)
 
-    # Greedily dissolve interior edges as long as the merged face remains valid
-    # (merging two faces that share >1 edge or create a hole-loop would fail or
-    # create duplicate verts, so we check before dissolving).
-    for e in interior_edges:
-        if not e.is_valid or len(e.link_faces) != 2:
-            continue
-        f1, f2 = e.link_faces[0], e.link_faces[1]
-        if f1 == f2 or f1 not in face_set or f2 not in face_set:
-            continue
-        # Only dissolve if f1 and f2 share EXACTLY this single edge
-        # (if they share 2+ edges, dissolving would create a self-touching hole loop)
-        shared_edges = [ed for ed in f1.edges if ed in f2.edges]
-        if len(shared_edges) != 1:
-            continue
-        # Also verify f1 and f2 share only the 2 vertices of this edge
-        shared_verts = set(f1.verts).intersection(f2.verts)
-        if len(shared_verts) != 2:
-            continue
-        try:
-            bmesh.ops.dissolve_edges(bm, edges=[e], use_verts=False, use_face_split=False)
-            # Re-sync face_set with valid faces
-            face_set = {f for f in face_set if f.is_valid}
-        except Exception:
-            pass
+    # Greedily dissolve interior edges in multiple passes until no more safe merges exist
+    changed = True
+    while changed:
+        changed = False
+        for e in list(interior_edges):
+            if not e.is_valid or len(e.link_faces) != 2:
+                continue
+            f1, f2 = e.link_faces[0], e.link_faces[1]
+            if f1 == f2 or f1 not in face_set or f2 not in face_set:
+                continue
+            shared_edges = [ed for ed in f1.edges if ed in f2.edges]
+            if len(shared_edges) != 1:
+                continue
+            shared_verts = set(f1.verts).intersection(f2.verts)
+            if len(shared_verts) != 2:
+                continue
+            try:
+                bmesh.ops.dissolve_edges(bm, edges=[e], use_verts=False, use_face_split=False)
+                face_set = {f for f in face_set if f.is_valid}
+                changed = True
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -445,27 +617,49 @@ def _sample_edge_uvs_matching_verts(edge, face, verts):
     u0 = c2d.FirstParameter()
     u1 = c2d.LastParameter()
 
-    # Check whether u0 or u1 is closer in 3D to verts[0]
+    # Align UV direction with `verts` using both endpoint proximity and initial tangent
+    # (verts[0] -> verts[1] works for both open arcs and closed 360° circles!)
     surf = BRepAdaptor_Surface(face, True)
+    denom = max(1, count - 1)
+    step = (u1 - u0) / denom
+
     p2_0 = c2d.Value(u0)
     p2_1 = c2d.Value(u1)
+    p2_step_fwd = c2d.Value(u0 + step)
+    p2_step_rev = c2d.Value(u1 - step)
+
     p3_0 = surf.Value(p2_0.X(), p2_0.Y())
     p3_1 = surf.Value(p2_1.X(), p2_1.Y())
+    p3_fwd = surf.Value(p2_step_fwd.X(), p2_step_fwd.Y())
+    p3_rev = surf.Value(p2_step_rev.X(), p2_step_rev.Y())
 
     v0_co = verts[0].co
     v_last_co = verts[-1].co
-    # Compare relative alignment (scale-invariant using direction if endpoints differ)
-    if v0_co != v_last_co:
-        # Infer scale from ratio or just compare dot product of directions
-        d_vert = v_last_co - v0_co
+
+    flip = False
+    if (v_last_co - v0_co).length_squared > 1e-12:
+        # Open edge: compare chord direction (v_last - v0) vs (p3_1 - p3_0)
+        d_vert = (v_last_co - v0_co).normalized()
         d_surf = Vector((p3_1.X() - p3_0.X(), p3_1.Y() - p3_0.Y(), p3_1.Z() - p3_0.Z()))
-        if d_vert.dot(d_surf) < 0.0:
-            u0, u1 = u1, u0
-    elif edge.Orientation() == TopAbs_REVERSED:
+        if d_surf.length_squared > 1e-12:
+            if d_vert.dot(d_surf.normalized()) < 0.0:
+                flip = True
+    else:
+        # Closed 360° edge: compare initial tangent (verts[1] - verts[0]) vs fwd/rev tangents
+        d_vert = verts[1].co - verts[0].co
+        if d_vert.length_squared > 1e-12:
+            d_fwd = Vector((p3_fwd.X() - p3_0.X(), p3_fwd.Y() - p3_0.Y(), p3_fwd.Z() - p3_0.Z()))
+            d_rev = Vector((p3_rev.X() - p3_1.X(), p3_rev.Y() - p3_1.Y(), p3_rev.Z() - p3_1.Z()))
+            if d_fwd.length_squared > 1e-12 and d_rev.length_squared > 1e-12:
+                if d_vert.normalized().dot(d_rev.normalized()) > d_vert.normalized().dot(d_fwd.normalized()):
+                    flip = True
+        elif edge.Orientation() == TopAbs_REVERSED:
+            flip = True
+
+    if flip:
         u0, u1 = u1, u0
 
     uvs = []
-    denom = max(1, count - 1)
     for i in range(count):
         t = u0 + (u1 - u0) * (i / denom)
         p2 = c2d.Value(t)
@@ -528,6 +722,168 @@ def _merge_smooth_chains(outer_runs, face):
     return sides
 
 
+def _mesh_seamed_periodic_band(
+    bm, vert_map, face, surf, gprop, outer_runs, cat_slot, cad_idx,
+    cad_idx_layer, vert_normals, scale
+):
+    """
+    Handles 360° seamed periodic surfaces (Cylinders, Cones, Torus fillets)
+    where OpenCASCADE stores a single 4-edge wire:
+      [ring_a, seam_fwd, ring_b, seam_rev]  (two opposite edges are IsSame).
+    Avoids Coons UV 0/2pi seam jumps and guarantees zero-twist 100% pure quads.
+    """
+    if len(outer_runs) != 4:
+        return False
+
+    (e0, v0), (e1, v1), (e2, v2), (e3, v3) = outer_runs
+
+    if e1.IsSame(e3):
+        ring_a_e, ring_a_v = e0, v0
+        seam_e, seam_v = e1, v1
+        ring_b_e, ring_b_v = e2, v2
+    elif e0.IsSame(e2):
+        ring_a_e, ring_a_v = e1, v1
+        seam_e, seam_v = e2, v2
+        ring_b_e, ring_b_v = e3, v3
+    else:
+        return False
+
+    # Sample 2D UVs along each edge aligned with vertex order
+    uv_a_full = _sample_edge_uvs_matching_verts(ring_a_e, face, ring_a_v)
+    uv_b_full = _sample_edge_uvs_matching_verts(ring_b_e, face, ring_b_v)
+    uv_s = _sample_edge_uvs_matching_verts(seam_e, face, seam_v)
+
+    # Strip closing duplicate vertex from closed rings
+    if len(ring_a_v) > 3 and ring_a_v[0] == ring_a_v[-1]:
+        ring_a_v = ring_a_v[:-1]
+        uv_a_full = uv_a_full[:-1]
+    if len(ring_b_v) > 3 and ring_b_v[0] == ring_b_v[-1]:
+        ring_b_v = ring_b_v[:-1]
+        uv_b_full = uv_b_full[:-1]
+
+    na = len(ring_a_v)
+    nb = len(ring_b_v)
+    ns = len(seam_v)
+    if na < 3 or nb < 3 or ns < 2:
+        return False
+
+    # Ensure seam_v starts at ring_a and ends at ring_b
+    if seam_v[0] != ring_a_v[0] and seam_v[-1] == ring_a_v[0]:
+        seam_v = list(reversed(seam_v))
+        uv_s = list(reversed(uv_s))
+
+    # Align ring_a so index 0 is seam_v[0]
+    if seam_v[0] in ring_a_v:
+        idx0 = ring_a_v.index(seam_v[0])
+        ring_a_v = ring_a_v[idx0:] + ring_a_v[:idx0]
+        uv_a_full = uv_a_full[idx0:] + uv_a_full[:idx0]
+
+    # Align ring_b so index 0 is seam_v[-1]
+    if seam_v[-1] in ring_b_v:
+        idx1 = ring_b_v.index(seam_v[-1])
+        ring_b_v = ring_b_v[idx1:] + ring_b_v[:idx1]
+        uv_b_full = uv_b_full[idx1:] + uv_b_full[:idx1]
+
+    # Guarantee same 3D winding direction (prevents 360° bowtie twist!)
+    tan_a = ring_a_v[1].co - ring_a_v[0].co
+    tan_b_fwd = ring_b_v[1].co - ring_b_v[0].co
+    tan_b_rev = ring_b_v[-1].co - ring_b_v[0].co
+    if tan_a.dot(tan_b_rev) > tan_a.dot(tan_b_fwd):
+        # Reverse ring_b while keeping index 0 anchored at seam_v[-1]
+        ring_b_v = [ring_b_v[0]] + list(reversed(ring_b_v[1:]))
+        uv_b_full = [uv_b_full[0]] + list(reversed(uv_b_full[1:]))
+
+    # Identify periodic ring axis vs profile (seam) axis
+    du_a = max(uv[0] for uv in uv_a_full) - min(uv[0] for uv in uv_a_full)
+    dv_a = max(uv[1] for uv in uv_a_full) - min(uv[1] for uv in uv_a_full)
+    ring_axis = 0 if du_a >= dv_a else 1
+    prof_axis = 1 - ring_axis
+
+    # Record boundary normals
+    for v, uv in zip(ring_a_v, uv_a_full):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
+    for v, uv in zip(ring_b_v, uv_b_full):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
+    for v, uv in zip(seam_v, uv_s):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
+
+    # Build intermediate rings using exact seam_v[r] at i=0 and surface evaluation for i=1..na-1
+    rings_v = [ring_a_v]
+    rings_uv = [uv_a_full]
+
+    for r in range(1, ns - 1):
+        p_val = uv_s[r][prof_axis]
+        ring_v = [seam_v[r]]
+        ring_uv = [uv_s[r]]
+        for i in range(1, na):
+            r_val = uv_a_full[i][ring_axis]
+            uv = (r_val, p_val) if ring_axis == 0 else (p_val, r_val)
+            v = _get_or_create_vert(bm, vert_map, surf.Value(uv[0], uv[1]), scale)
+            n = _surface_normal(gprop, uv[0], uv[1])
+            if n is not None:
+                vert_normals[(cad_idx, v)] = n
+            ring_v.append(v)
+            ring_uv.append(uv)
+        rings_v.append(ring_v)
+        rings_uv.append(ring_uv)
+
+    rings_v.append(ring_b_v)
+    rings_uv.append(uv_b_full)
+
+    # Stitch all pure quad bands around 360°
+    for r in range(len(rings_v) - 1):
+        ra_v, ra_uv = rings_v[r], rings_uv[r]
+        rb_v, rb_uv = rings_v[r + 1], rings_uv[r + 1]
+        if len(ra_v) == len(rb_v):
+            n_ring = len(ra_v)
+            for i in range(n_ring):
+                i_next = (i + 1) % n_ring
+                q = (ra_v[i], ra_v[i_next], rb_v[i_next], rb_v[i])
+                mu = 0.25 * (ra_uv[i][0] + ra_uv[i_next][0] + rb_uv[i_next][0] + rb_uv[i][0])
+                mv = 0.25 * (ra_uv[i][1] + ra_uv[i_next][1] + rb_uv[i_next][1] + rb_uv[i][1])
+                _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+        else:
+            ia, ib = 0, 0
+            la, lb = len(ra_v), len(rb_v)
+            while ia < la or ib < lb:
+                ia_next = (ia + 1) % la
+                ib_next = (ib + 1) % lb
+                if ia < la and ib < lb:
+                    ta = (ia + 1) / la
+                    tb = (ib + 1) / lb
+                    if abs(ta - tb) < 0.35:
+                        q = (ra_v[ia], ra_v[ia_next], rb_v[ib_next], rb_v[ib])
+                        mu = 0.25 * (ra_uv[ia][0] + ra_uv[ia_next][0] + rb_uv[ib_next][0] + rb_uv[ib][0])
+                        mv = 0.25 * (ra_uv[ia][1] + ra_uv[ia_next][1] + rb_uv[ib_next][1] + rb_uv[ib][1])
+                        _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+                        ia += 1
+                        ib += 1
+                    elif ta < tb:
+                        tri = (ra_v[ia], ra_v[ia_next], rb_v[ib % lb])
+                        _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, ra_uv[ia][0], ra_uv[ia][1]))
+                        ia += 1
+                    else:
+                        tri = (ra_v[ia % la], rb_v[ib_next], rb_v[ib])
+                        _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, rb_uv[ib][0], rb_uv[ib][1]))
+                        ib += 1
+                elif ia < la:
+                    tri = (ra_v[ia], ra_v[ia_next], rb_v[0])
+                    _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, ra_uv[ia][0], ra_uv[ia][1]))
+                    ia += 1
+                else:
+                    tri = (ra_v[0], rb_v[ib_next], rb_v[ib])
+                    _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, rb_uv[ib][0], rb_uv[ib][1]))
+                    ib += 1
+
+    return True
+
+
 def _mesh_quad_grid(
     bm, vert_map, face, surf, gprop, outer_runs, cat_slot, cad_idx,
     cad_idx_layer, vert_normals, scale
@@ -551,6 +907,26 @@ def _mesh_quad_grid(
     top_v, uv_t = list(reversed(v2)), list(reversed(uv2))
     right_v, uv_r = v1, uv1
     left_v, uv_l = list(reversed(v3)), list(reversed(uv3))
+
+    # Unwrap periodic UV sheets (e.g. Torus/Cylinder crossing 0 / 2pi) so all 4
+    # boundary UV curves meet continuously at the 4 corners before Coons interpolation
+    def _shift_uv_chain(chain, target_uv, pu, pv):
+        du = 0.0
+        dv = 0.0
+        if pu > 0.0:
+            du = round((target_uv[0] - chain[0][0]) / pu) * pu
+        if pv > 0.0:
+            dv = round((target_uv[1] - chain[0][1]) / pv) * pv
+        if abs(du) > 1e-9 or abs(dv) > 1e-9:
+            return [(u + du, v + dv) for (u, v) in chain]
+        return chain
+
+    pu = surf.UPeriod() if surf.IsUPeriodic() else 0.0
+    pv = surf.VPeriod() if surf.IsVPeriodic() else 0.0
+    if pu > 0.0 or pv > 0.0:
+        uv_l = _shift_uv_chain(uv_l, uv_b[0], pu, pv)
+        uv_r = _shift_uv_chain(uv_r, uv_b[-1], pu, pv)
+        uv_t = _shift_uv_chain(uv_t, uv_l[-1], pu, pv)
 
     # Case 1: Exact matching opposite counts -> pure structured quad grid!
     if len(bottom_v) == len(top_v) and len(right_v) == len(left_v):
@@ -795,15 +1171,276 @@ def _mesh_3way_corner(
     return True
 
 
+def _point_to_segment_dist_2d(p, a, b):
+    """Returns shortest 2D Euclidean distance from point `p` to segment `a-b`."""
+    ab = b - a
+    len_sq = ab.length_squared
+    if len_sq < 1e-12:
+        return (p - a).length
+    t = max(0.0, min(1.0, (p - a).dot(ab) / len_sq))
+    proj = a + ab * t
+    return (p - proj).length
+
+
+def _signed_area_2d(pts):
+    """Returns signed area of a 2D polygon (>0 for CCW, <0 for CW)."""
+    area = 0.0
+    n = len(pts)
+    for i in range(n):
+        p0 = pts[i]
+        p1 = pts[(i + 1) % n]
+        area += p0.x * p1.y - p1.x * p0.y
+    return 0.5 * area
+
+
+def _compute_outward_offset_loop_2d(hole_pts, offset_dist):
+    """
+    Offsets a 2D hole loop outward (into the surrounding flat face) by `offset_dist`
+    with miter clamping so sharp corners never spike.
+    """
+    n = len(hole_pts)
+    ccw = _signed_area_2d(hole_pts) > 0.0
+
+    edge_normals = []
+    for i in range(n):
+        d = hole_pts[(i + 1) % n] - hole_pts[i]
+        if d.length > 1e-9:
+            d = d.normalized()
+        # Outward from hole: right normal for CCW, left normal for CW
+        en = Vector((d.y, -d.x)) if ccw else Vector((-d.y, d.x))
+        edge_normals.append(en)
+
+    out_pts = []
+    for i in range(n):
+        n_prev = edge_normals[(i - 1) % n]
+        n_curr = edge_normals[i]
+        bisector = n_prev + n_curr
+        if bisector.length < 1e-6:
+            offset_vec = n_curr * offset_dist
+        else:
+            bisector.normalize()
+            cos_half = max(0.35, bisector.dot(n_curr))
+            miter_len = min(offset_dist / cos_half, offset_dist * 1.5)
+            offset_vec = bisector * miter_len
+        out_pts.append(hole_pts[i] + offset_vec)
+    return out_pts
+
+
+def _mesh_periodic_ring(
+    bm, vert_map, face, surf, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
+    cad_idx_layer, vert_normals, category, params
+):
+    """
+    Handles 360-degree periodic tubes & fillet rings (Cylinders, Cones, Tori,
+    revolved fillets) that OpenCASCADE represents as 2 separate closed loops
+    (1 outer wire + 1 inner wire, no seam edge).
+    Generates 100% pure quad rings around 360° with exact analytic CAD normals.
+    """
+    if len(inner_runs) != 1:
+        return False
+
+    loop_a_v, loop_a_uv = _runs_to_loop_with_uvs(outer_runs, face)
+    loop_b_v, loop_b_uv = _runs_to_loop_with_uvs(inner_runs[0], face)
+
+    na = len(loop_a_v)
+    nb = len(loop_b_v)
+    if na < 3 or nb < 3:
+        return False
+
+    # Identify which UV axis is periodic (the ring) vs profile (across the fillet/cylinder)
+    u_vals_a = [uv[0] for uv in loop_a_uv]
+    v_vals_a = [uv[1] for uv in loop_a_uv]
+    u_span_a = max(u_vals_a) - min(u_vals_a)
+    v_span_a = max(v_vals_a) - min(v_vals_a)
+
+    if u_span_a >= v_span_a:
+        ring_axis = 0  # u = around circle, v = along cylinder/fillet profile
+    else:
+        ring_axis = 1  # v = around circle, u = along profile
+
+    prof_axis = 1 - ring_axis
+
+    prof_a = sum(uv[prof_axis] for uv in loop_a_uv) / na
+    prof_b = sum(uv[prof_axis] for uv in loop_b_uv) / nb
+
+    # On periodic profile surfaces (e.g. Torus), clamp into face's exact UV bounds
+    # so a 90° concave fillet never wraps the 270° long way around the torus!
+    if prof_axis == 1 and surf.IsVPeriodic():
+        v_min, v_max = surf.FirstVParameter(), surf.LastVParameter()
+        period = surf.VPeriod()
+        while prof_a < v_min - 1e-4:
+            prof_a += period
+        while prof_a > v_max + 1e-4:
+            prof_a -= period
+        while prof_b < v_min - 1e-4:
+            prof_b += period
+        while prof_b > v_max + 1e-4:
+            prof_b -= period
+    elif prof_axis == 0 and surf.IsUPeriodic():
+        u_min, u_max = surf.FirstUParameter(), surf.LastUParameter()
+        period = surf.UPeriod()
+        while prof_a < u_min - 1e-4:
+            prof_a += period
+        while prof_a > u_max + 1e-4:
+            prof_a -= period
+        while prof_b < u_min - 1e-4:
+            prof_b += period
+        while prof_b > u_max + 1e-4:
+            prof_b -= period
+
+    prof_span = abs(prof_b - prof_a)
+    if prof_span < 1e-6:
+        return False
+
+    # Ensure loop_b winds in the same 3D direction as loop_a
+    # Compare tangent at start of loop_a against nearest segment in loop_b
+    def _nearest_idx(target_co, verts):
+        best_i = 0
+        best_d = (verts[0].co - target_co).length_squared
+        for idx in range(1, len(verts)):
+            d = (verts[idx].co - target_co).length_squared
+            if d < best_d:
+                best_d = d
+                best_i = idx
+        return best_i
+
+    b_start = _nearest_idx(loop_a_v[0].co, loop_b_v)
+    tan_a = (loop_a_v[1].co - loop_a_v[0].co)
+    tan_b_fwd = (loop_b_v[(b_start + 1) % nb].co - loop_b_v[b_start].co)
+    tan_b_rev = (loop_b_v[(b_start - 1) % nb].co - loop_b_v[b_start].co)
+
+    if tan_a.dot(tan_b_rev) > tan_a.dot(tan_b_fwd):
+        loop_b_v = list(reversed(loop_b_v))
+        loop_b_uv = list(reversed(loop_b_uv))
+        b_start = _nearest_idx(loop_a_v[0].co, loop_b_v)
+
+    # Circularly rotate loop_b so index 0 aligns with loop_a[0] (zero twist)
+    loop_b_v = loop_b_v[b_start:] + loop_b_v[:b_start]
+    loop_b_uv = loop_b_uv[b_start:] + loop_b_uv[:b_start]
+
+    # Determine profile segment count (1 for straight cylinder/cone, fillet_segments for torus fillet)
+    stype = surf.GetType()
+    if stype in (GeomAbs_Cylinder,):
+        n_prof = 1
+    elif stype == GeomAbs_Torus:
+        fillet_segments = max(1, int(params["fillet_segments"]))
+        fillet_proportional = bool(params["fillet_proportional"])
+        fillet_max_radius = max(0.1, float(params["fillet_max_radius"]))
+        angle_factor = prof_span / (math.pi * 0.5)
+        if category == "FILLET":
+            if fillet_proportional:
+                r = surf.Torus().MinorRadius()
+                rad_ratio = min(r / fillet_max_radius, 1.5)
+                rad_factor = 0.5 + 0.75 * math.sqrt(max(rad_ratio, 0.01))
+                n_prof = max(1, round(fillet_segments * angle_factor * rad_factor))
+            else:
+                n_prof = max(1, round(fillet_segments * angle_factor))
+        else:
+            curve_res = max(4, int(params["curve_resolution"]))
+            n_prof = max(2, round(curve_res * (prof_span / (2.0 * math.pi))))
+    else:
+        fillet_segments = max(1, int(params["fillet_segments"]))
+        n_prof = fillet_segments if category == "FILLET" else max(2, fillet_segments)
+
+    scale = params["scale_factor"]
+
+    # Record boundary normals
+    for v, uv in zip(loop_a_v, loop_a_uv):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
+    for v, uv in zip(loop_b_v, loop_b_uv):
+        n = _surface_normal(gprop, uv[0], uv[1])
+        if n is not None:
+            vert_normals[(cad_idx, v)] = n
+
+    # Build intermediate profile rings
+    rings_v = [loop_a_v]
+    rings_uv = [loop_a_uv]
+
+    for r in range(1, n_prof):
+        frac = r / n_prof
+        p_val = prof_a + (prof_b - prof_a) * frac
+        ring_v = []
+        ring_uv = []
+        for i in range(na):
+            r_val = loop_a_uv[i][ring_axis]
+            uv = (r_val, p_val) if ring_axis == 0 else (p_val, r_val)
+            v = _get_or_create_vert(bm, vert_map, surf.Value(uv[0], uv[1]), scale)
+            n = _surface_normal(gprop, uv[0], uv[1])
+            if n is not None:
+                vert_normals[(cad_idx, v)] = n
+            ring_v.append(v)
+            ring_uv.append(uv)
+        rings_v.append(ring_v)
+        rings_uv.append(ring_uv)
+
+    rings_v.append(loop_b_v)
+    rings_uv.append(loop_b_uv)
+
+    # Stitch all pure quad bands between consecutive rings
+    for r in range(len(rings_v) - 1):
+        ra_v, ra_uv = rings_v[r], rings_uv[r]
+        rb_v, rb_uv = rings_v[r + 1], rings_uv[r + 1]
+        if len(ra_v) == len(rb_v):
+            n_ring = len(ra_v)
+            for i in range(n_ring):
+                i_next = (i + 1) % n_ring
+                q = (ra_v[i], ra_v[i_next], rb_v[i_next], rb_v[i])
+                mu = 0.25 * (ra_uv[i][0] + ra_uv[i_next][0] + rb_uv[i_next][0] + rb_uv[i][0])
+                mv = 0.25 * (ra_uv[i][1] + ra_uv[i_next][1] + rb_uv[i_next][1] + rb_uv[i][1])
+                _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+        else:
+            # Unequal ring counts: zip cleanly with quads + minimal transition tris
+            ia, ib = 0, 0
+            la, lb = len(ra_v), len(rb_v)
+            while ia < la or ib < lb:
+                ia_next = (ia + 1) % la
+                ib_next = (ib + 1) % lb
+                if ia < la and ib < lb:
+                    ta = (ia + 1) / la
+                    tb = (ib + 1) / lb
+                    if abs(ta - tb) < 0.35:
+                        q = (ra_v[ia], ra_v[ia_next], rb_v[ib_next], rb_v[ib])
+                        mu = 0.25 * (ra_uv[ia][0] + ra_uv[ia_next][0] + rb_uv[ib_next][0] + rb_uv[ib][0])
+                        mv = 0.25 * (ra_uv[ia][1] + ra_uv[ia_next][1] + rb_uv[ib_next][1] + rb_uv[ib][1])
+                        _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, mu, mv))
+                        ia += 1
+                        ib += 1
+                    elif ta < tb:
+                        tri = (ra_v[ia], ra_v[ia_next], rb_v[ib % lb])
+                        _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, ra_uv[ia][0], ra_uv[ia][1]))
+                        ia += 1
+                    else:
+                        tri = (ra_v[ia % la], rb_v[ib_next], rb_v[ib])
+                        _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, rb_uv[ib][0], rb_uv[ib][1]))
+                        ib += 1
+                elif ia < la:
+                    tri = (ra_v[ia], ra_v[ia_next], rb_v[0])
+                    _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, ra_uv[ia][0], ra_uv[ia][1]))
+                    ia += 1
+                else:
+                    tri = (ra_v[0], rb_v[ib_next], rb_v[ib])
+                    _make_bm_face(bm, tri, cat_slot, cad_idx, cad_idx_layer, _surface_normal(gprop, rb_uv[ib][0], rb_uv[ib][1]))
+                    ib += 1
+
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Stage 3: Flat & Trimmed Face Handler
 # ---------------------------------------------------------------------------
 
 def _mesh_flat_face(
-    bm, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
-    cad_idx_layer, vert_normals, flat_face_mode
+    bm, vert_map, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
+    cad_idx_layer, vert_normals, params
 ):
-    """Meshes a planar face as clean N-gons (with minimal hole bridges) or planar quads/tris."""
+    """
+    Meshes a planar face as clean N-gons (with minimal hole bridges) or planar quads/tris.
+    When `hole_collar` is enabled, generates a concentric pure-quad support ring
+    around every inner hole/boss footprint on the plane before filling the outer region.
+    """
+    flat_face_mode = params["flat_face_mode"]
     outer_verts, outer_uvs = _runs_to_loop_with_uvs(outer_runs, face)
     if len(outer_verts) < 3:
         return
@@ -828,16 +1465,83 @@ def _mesh_flat_face(
                 )
         return
 
-    # Planar face WITH inner holes: tessellate in 2D UV space, then optionally
-    # dissolve interior edges into minimal clean N-gons or join into quads.
-    all_verts = list(outer_verts)
-    poly_loops_2d = [[Vector((u, v)) for (u, v) in outer_uvs]]
-
+    # Collect all inner hole loops
+    outer_2d = [Vector((u, v)) for (u, v) in outer_uvs]
+    holes_data = []
     for hole_runs in inner_runs:
         h_verts, h_uvs = _runs_to_loop_with_uvs(hole_runs, face)
         if len(h_verts) >= 3:
-            all_verts.extend(h_verts)
-            poly_loops_2d.append([Vector((u, v)) for (u, v) in h_uvs])
+            holes_data.append((h_verts, [Vector((u, v)) for (u, v) in h_uvs]))
+
+    # Optional concentric quad support collar(s) around each inner hole / filleted boss
+    use_collar = bool(params.get("hole_collar", True))
+    req_collar_w = float(params.get("hole_collar_width", 2.0))
+    collar_rings = max(1, int(params.get("hole_collar_rings", 1)))
+    scale = params["scale_factor"]
+
+    active_inner_loops = []
+    if use_collar and req_collar_w > 0.01 and holes_data:
+        surf = BRepAdaptor_Surface(face, True)
+        for h_idx, (h_verts, h_2d) in enumerate(holes_data):
+            # Compute minimum safe clearance to outer boundary and all other holes
+            min_clear = float("inf")
+            n_out = len(outer_2d)
+            for p in h_2d:
+                for k in range(n_out):
+                    d = _point_to_segment_dist_2d(p, outer_2d[k], outer_2d[(k + 1) % n_out])
+                    if d < min_clear:
+                        min_clear = d
+            for other_idx, (_, other_2d) in enumerate(holes_data):
+                if other_idx == h_idx:
+                    continue
+                n_oth = len(other_2d)
+                for p in h_2d:
+                    for k in range(n_oth):
+                        d = _point_to_segment_dist_2d(p, other_2d[k], other_2d[(k + 1) % n_oth])
+                        if d < min_clear:
+                            min_clear = d
+
+            total_safe_w = min(req_collar_w * collar_rings, 0.40 * min_clear)
+            step_w = total_safe_w / collar_rings
+            if step_w > 0.05:
+                prev_verts = h_verts
+                prev_2d = h_2d
+                for hv in h_verts:
+                    if plane_n is not None:
+                        vert_normals[(cad_idx, hv)] = plane_n
+
+                for ring_i in range(1, collar_rings + 1):
+                    collar_2d = _compute_outward_offset_loop_2d(h_2d, step_w * ring_i)
+                    collar_verts = []
+                    for p2 in collar_2d:
+                        pnt = surf.Value(p2.x, p2.y)
+                        cv = _get_or_create_vert(bm, vert_map, pnt, scale)
+                        collar_verts.append(cv)
+                        if plane_n is not None:
+                            vert_normals[(cad_idx, cv)] = plane_n
+
+                    nh = len(prev_verts)
+                    for i in range(nh):
+                        i_next = (i + 1) % nh
+                        q = (prev_verts[i], prev_verts[i_next], collar_verts[i_next], collar_verts[i])
+                        _make_bm_face(bm, q, cat_slot, cad_idx, cad_idx_layer, plane_n)
+
+                    prev_verts = collar_verts
+                    prev_2d = collar_2d
+
+                active_inner_loops.append((prev_verts, prev_2d))
+            else:
+                active_inner_loops.append((h_verts, h_2d))
+    else:
+        active_inner_loops = holes_data
+
+    # Tessellate remaining flat region between outer loop and (collar or hole) inner loops
+    all_verts = list(outer_verts)
+    poly_loops_2d = [outer_2d]
+
+    for i_verts, i_2d in active_inner_loops:
+        all_verts.extend(i_verts)
+        poly_loops_2d.append(i_2d)
 
     for v in all_verts:
         if plane_n is not None:
@@ -1022,7 +1726,7 @@ def build_cad_preview_mesh(shape, mesh_data, params):
 
     mesh_data.update()
 
-    return {
+    stats = {
         "cad_flat": cad_counts["FLAT"],
         "cad_fillet": cad_counts["FILLET"],
         "cad_curved": cad_counts["CURVED"],
@@ -1031,7 +1735,11 @@ def build_cad_preview_mesh(shape, mesh_data, params):
         "tris": n_tris,
         "ngons": n_ngons,
         "non_manifold": n_non_manifold,
+        "path_counts": path_counts,
+        "face_reports": face_reports,
     }
+    _SHAPE_CACHE["last_stats"] = stats
+    return stats
 
 
 # ---------------------------------------------------------------------------
@@ -1059,47 +1767,127 @@ def build_retopo_mesh(shape, mesh_data, params):
 
     cat_to_slot = {"FLAT": 0, "FILLET": 1, "CURVED": 2}
     cad_counts = {"FLAT": 0, "FILLET": 0, "CURVED": 0}
+    path_counts = {
+        "flat": 0,
+        "seamed_periodic": 0,
+        "two_loop_periodic": 0,
+        "quad_grid": 0,
+        "corner_3way": 0,
+        "trimmed_fallback": 0,
+    }
     scale = params["scale_factor"]
-    flat_face_mode = params["flat_face_mode"]
+    face_reports = []
 
     # Stage 2 & 3: Build faces by classification
     for cad_idx, (face, category) in enumerate(classified):
         cad_counts[category] += 1
         cat_slot = cat_to_slot[category]
         gprop = BRepGProp_Face(face)
+        surf = BRepAdaptor_Surface(face, True)
+        stype = surf.GetType()
+        stype_name = str(stype).split(".")[-1].replace("GeomAbs_", "")
+
+        rad_mm = ""
+        maj_rad_mm = ""
+        if stype == GeomAbs_Cylinder:
+            rad_mm = round(surf.Cylinder().Radius(), 4)
+        elif stype == GeomAbs_Torus:
+            rad_mm = round(surf.Torus().MinorRadius(), 4)
+            maj_rad_mm = round(surf.Torus().MajorRadius(), 4)
+        elif stype == GeomAbs_Sphere:
+            rad_mm = round(surf.Sphere().Radius(), 4)
+
         outer_runs, inner_runs = _extract_face_wires(face, sampled_buckets)
-        if not outer_runs:
-            continue
+        edge_lens = [len(v) for _, v in outer_runs]
+        used_path = "skipped"
 
-        if category == "FLAT":
-            _mesh_flat_face(
-                bm, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
-                cad_idx_layer, vert_normals, flat_face_mode,
-            )
-        else:
-            surf = BRepAdaptor_Surface(face, True)
-            handled = False
-            if not inner_runs:
-                if len(outer_runs) >= 4:
-                    handled = _mesh_quad_grid(
-                        bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
-                        cad_idx, cad_idx_layer, vert_normals, scale,
-                    )
-                elif len(outer_runs) == 3:
-                    handled = _mesh_3way_corner(
-                        bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
-                        cad_idx, cad_idx_layer, vert_normals, scale,
-                    )
-            if not handled:
-                _mesh_trimmed_curved_face(
-                    bm, face, gprop, outer_runs, inner_runs, cat_slot,
-                    cad_idx, cad_idx_layer, vert_normals,
+        if outer_runs:
+            if category == "FLAT":
+                _mesh_flat_face(
+                    bm, vert_map, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
+                    cad_idx_layer, vert_normals, params,
                 )
+                path_counts["flat"] += 1
+                used_path = "flat"
+            else:
+                handled = False
+                if not inner_runs:
+                    if len(outer_runs) == 4:
+                        handled = _mesh_seamed_periodic_band(
+                            bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
+                            cad_idx, cad_idx_layer, vert_normals, scale,
+                        )
+                        if handled:
+                            path_counts["seamed_periodic"] += 1
+                            used_path = "seamed_periodic"
+                    if not handled and len(outer_runs) >= 4:
+                        handled = _mesh_quad_grid(
+                            bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
+                            cad_idx, cad_idx_layer, vert_normals, scale,
+                        )
+                        if handled:
+                            path_counts["quad_grid"] += 1
+                            used_path = "quad_grid"
+                    elif not handled and len(outer_runs) == 3:
+                        handled = _mesh_3way_corner(
+                            bm, vert_map, face, surf, gprop, outer_runs, cat_slot,
+                            cad_idx, cad_idx_layer, vert_normals, scale,
+                        )
+                        if handled:
+                            path_counts["corner_3way"] += 1
+                            used_path = "corner_3way"
+                elif len(inner_runs) == 1:
+                    handled = _mesh_periodic_ring(
+                        bm, vert_map, face, surf, gprop, outer_runs, inner_runs,
+                        cat_slot, cad_idx, cad_idx_layer, vert_normals, category, params,
+                    )
+                    if handled:
+                        path_counts["two_loop_periodic"] += 1
+                        used_path = "two_loop_periodic"
+                if not handled:
+                    _mesh_trimmed_curved_face(
+                        bm, face, gprop, outer_runs, inner_runs, cat_slot,
+                        cad_idx, cad_idx_layer, vert_normals,
+                    )
+                    path_counts["trimmed_fallback"] += 1
+                    used_path = "trimmed_fallback"
+                    print(
+                        f"[CADReToPoly] Fallback face #{cad_idx} ({category}, stype={stype_name}): "
+                        f"outer_edges={len(outer_runs)} {edge_lens}, inner_wires={len(inner_runs)}"
+                    )
 
-    # Compute topology stats before freeing bmesh
+        face_reports.append({
+            "cad_face_idx": cad_idx,
+            "category": category,
+            "surface_type": stype_name,
+            "radius_mm": rad_mm,
+            "major_radius_mm": maj_rad_mm,
+            "outer_edge_count": len(outer_runs),
+            "outer_edge_verts": "|".join(str(x) for x in edge_lens),
+            "inner_wire_count": len(inner_runs),
+            "mesher_path": used_path,
+            "out_quads": 0,
+            "out_tris": 0,
+            "out_ngons": 0,
+        })
+
+    print(f"[CADReToPoly] Mesher paths: {path_counts}")
+
+    # Compute topology stats (global + per-CAD-face) before freeing bmesh
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
+
+    for f in bm.faces:
+        c_idx = f[cad_idx_layer]
+        if 0 <= c_idx < len(face_reports):
+            nv = len(f.verts)
+            if nv == 4:
+                face_reports[c_idx]["out_quads"] += 1
+            elif nv == 3:
+                face_reports[c_idx]["out_tris"] += 1
+            elif nv > 4:
+                face_reports[c_idx]["out_ngons"] += 1
 
     n_verts = len(bm.verts)
     n_quads = sum(1 for f in bm.faces if len(f.verts) == 4)
@@ -1138,7 +1926,7 @@ def build_retopo_mesh(shape, mesh_data, params):
 
     mesh_data.update()
 
-    return {
+    stats = {
         "cad_flat": cad_counts["FLAT"],
         "cad_fillet": cad_counts["FILLET"],
         "cad_curved": cad_counts["CURVED"],
@@ -1147,4 +1935,8 @@ def build_retopo_mesh(shape, mesh_data, params):
         "tris": n_tris,
         "ngons": n_ngons,
         "non_manifold": n_non_manifold,
+        "path_counts": path_counts,
+        "face_reports": face_reports,
     }
+    _SHAPE_CACHE["last_stats"] = stats
+    return stats

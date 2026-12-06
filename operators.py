@@ -1,7 +1,7 @@
 import os
 import bpy
 import bmesh
-from bpy_extras.io_utils import ImportHelper
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 from bpy.props import EnumProperty, StringProperty
 
 from . import mesher
@@ -265,6 +265,43 @@ class CADRETOPOLY_OT_toggle_split_normals(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class CADRETOPOLY_OT_export_debug_csv(bpy.types.Operator, ExportHelper):
+    """Inspector: choose a file path and export the per-face debug CSV report."""
+    bl_idname = "cadretopoly.export_debug_csv"
+    bl_label = "Export Debug CSV"
+    bl_description = "Choose where to save the per-face diagnostic CSV report"
+
+    filename_ext = ".csv"
+    filter_glob: StringProperty(
+        default="*.csv",
+        options={'HIDDEN'},
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return mesher.get_last_stats() is not None
+
+    def invoke(self, context, event):
+        step_path = mesher.get_cached_filepath()
+        if step_path:
+            stem = os.path.splitext(os.path.basename(step_path))[0] or "cadretopoly"
+            self.filepath = os.path.join(os.path.dirname(step_path), f"{stem}_retopo_debug.csv")
+        else:
+            self.filepath = "cadretopoly_retopo_debug.csv"
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        props = context.scene.cadretopoly
+        out_path = mesher.write_debug_csv(
+            self.filepath,
+            mesher.get_cached_filepath(),
+            props.to_mesher_params(),
+            mesher.get_last_stats(),
+        )
+        self.report({'INFO'}, f"Debug CSV saved: {out_path}")
+        return {'FINISHED'}
+
+
 classes = (
     CADRETOPOLY_OT_import_step,
     CADRETOPOLY_OT_confirm_retopo,
@@ -272,6 +309,7 @@ classes = (
     CADRETOPOLY_OT_select_by_type,
     CADRETOPOLY_OT_toggle_wireframe,
     CADRETOPOLY_OT_toggle_split_normals,
+    CADRETOPOLY_OT_export_debug_csv,
 )
 
 

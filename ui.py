@@ -46,6 +46,10 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         col = box.column(align=True)
         col.label(text="Surfaces & Normals:")
         col.prop(props, "flat_face_mode", text="")
+        col.prop(props, "hole_collar")
+        if props.hole_collar:
+            col.prop(props, "hole_collar_width")
+            col.prop(props, "hole_collar_rings")
         col.prop(props, "transfer_normals")
         col.prop(props, "scale_factor")
 
@@ -122,6 +126,9 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         op.select_mode = 'NGONS'
         op = col.operator("cadretopoly.select_by_type", text="Select Open / Non-Manifold Edges", icon='EDGESEL')
         op.select_mode = 'NON_MANIFOLD'
+
+        box.separator(factor=0.5)
+        box.operator("cadretopoly.export_debug_csv", text="Export Debug CSV...", icon='EXPORT')
 
 
 classes = (

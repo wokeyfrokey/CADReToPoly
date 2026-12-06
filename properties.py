@@ -122,6 +122,31 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         update=_on_live_preview_update,
     )
 
+    hole_collar: BoolProperty(
+        name="Circle/Hole Quad Collar",
+        description="Generate a concentric quad support ring around circular fillets and holes on flat planes",
+        default=True,
+        update=_on_live_preview_update,
+    )
+
+    hole_collar_width: FloatProperty(
+        name="Collar Width (mm)",
+        description="Target width of each concentric quad support ring (auto-clamped to avoid overlapping edges)",
+        default=2.0,
+        min=0.1,
+        max=50.0,
+        update=_on_live_preview_update,
+    )
+
+    hole_collar_rings: IntProperty(
+        name="Collar Rings",
+        description="Number of concentric quad ease-in loops around circular fillets and holes on flat planes",
+        default=1,
+        min=1,
+        max=4,
+        update=_on_live_preview_update,
+    )
+
     transfer_normals: BoolProperty(
         name="Transfer CAD Normals",
         description="Write exact analytic OCCT surface normals into Blender Custom Split Normals",
@@ -166,6 +191,9 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
             "fillet_max_radius": self.fillet_max_radius,
             "curve_resolution": self.curve_resolution,
             "flat_face_mode": self.flat_face_mode,
+            "hole_collar": self.hole_collar,
+            "hole_collar_width": self.hole_collar_width,
+            "hole_collar_rings": self.hole_collar_rings,
             "transfer_normals": self.transfer_normals,
             "scale_factor": self.scale_factor,
             "show_debug_colors": self.show_debug_colors,
