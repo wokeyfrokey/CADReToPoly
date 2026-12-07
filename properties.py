@@ -9,9 +9,12 @@ from bpy.props import (
 )
 
 
+_SUPPRESS_LIVE_UPDATE = False
+
+
 def _on_live_preview_update(self, context):
     """Live-updates the non-destructive retopo preview object when sliders change."""
-    if context is None or self.is_confirmed:
+    if _SUPPRESS_LIVE_UPDATE or context is None or self.is_confirmed:
         return
     from . import mesher
 
@@ -24,21 +27,24 @@ def _on_live_preview_update(self, context):
         return
 
     # If user is in Edit Mode while dragging a slider, switch briefly to Object Mode
-    was_edit = (context.mode == 'EDIT_MESH')
+    was_edit = (context.active_object is not None and context.mode == 'EDIT_MESH')
     if was_edit:
         try:
             bpy.ops.object.mode_set(mode='OBJECT')
         except Exception:
             return
 
-    stats = mesher.build_retopo_mesh(shape, preview_obj.data, self.to_mesher_params())
-    self.store_stats(stats)
-
-    if was_edit:
-        try:
-            bpy.ops.object.mode_set(mode='EDIT')
-        except Exception:
-            pass
+    try:
+        stats = mesher.build_retopo_mesh(shape, preview_obj.data, self.to_mesher_params())
+        self.store_stats(stats)
+    except Exception as exc:
+        print(f"[CADReToPoly] Live preview update failed: {exc}")
+    finally:
+        if was_edit:
+            try:
+                bpy.ops.object.mode_set(mode='EDIT')
+            except Exception:
+                pass
 
 
 def _on_debug_colors_update(self, context):
@@ -188,6 +194,22 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         update=_on_live_preview_update,
     )
 
+    surface_dev_tolerance: FloatProperty(
+        name="Surface Dev Tol (mm)",
+        description="Maximum allowed surface deviation (mm) before independent validation triggers a recovery strategy",
+        default=0.5,
+        min=0.01,
+        max=25.0,
+        precision=3,
+        update=_on_live_preview_update,
+    )
+
+    show_advanced: BoolProperty(
+        name="Advanced Settings",
+        description="Show specialized topology, tolerance, and collar parameters",
+        default=False,
+    )
+
     # --- Display ---
     show_debug_colors: BoolProperty(
         name="CAD Classification Colors",
@@ -206,7 +228,36 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
     stat_quads: IntProperty(name="Quads", default=0)
     stat_tris: IntProperty(name="Triangles", default=0)
     stat_ngons: IntProperty(name="N-gons", default=0)
-    stat_non_manifold: IntProperty(name="Open / Non-Manifold Edges", default=0)
+    stat_non_manifold: IntProperty(name="Unexpected Open / Non-Manifold Edges", default=0)
+    stat_model_status: StringProperty(name="Model Status", default="")
+    stat_winding_flips: IntProperty(name="Winding Flips", default=0)
+    stat_val_ok: IntProperty(name="Validated OK", default=0)
+    stat_val_recovered: IntProperty(name="Recovered", default=0)
+    stat_val_degraded: IntProperty(name="Degraded", default=0)
+    stat_val_failed: IntProperty(name="Failed", default=0)
+
+    def reset_to_defaults(self, context):
+        """Resets all retopology settings to sensible defaults with one preview rebuild."""
+        global _SUPPRESS_LIVE_UPDATE
+        _SUPPRESS_LIVE_UPDATE = True
+        try:
+            self.fillet_segments = 3
+            self.fillet_proportional = True
+            self.fillet_max_radius = 10.0
+            self.curve_resolution = 24
+            self.flat_face_mode = 'TOPOLOGY_QUAD'
+            self.enable_stepdown = True
+            self.balance_flat_loops = True
+            self.relax_iterations = 8
+            self.hole_collar = True
+            self.hole_collar_width = 2.0
+            self.hole_collar_rings = 1
+            self.transfer_normals = True
+            self.scale_factor = 0.001
+            self.surface_dev_tolerance = 0.5
+        finally:
+            _SUPPRESS_LIVE_UPDATE = False
+        _on_live_preview_update(self, context)
 
     def to_mesher_params(self):
         return {
@@ -221,6 +272,7 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
             "hole_collar": self.hole_collar,
             "hole_collar_width": self.hole_collar_width,
             "hole_collar_rings": self.hole_collar_rings,
+            "surface_dev_tolerance": self.surface_dev_tolerance,
             "transfer_normals": self.transfer_normals,
             "scale_factor": self.scale_factor,
             "show_debug_colors": self.show_debug_colors,
@@ -235,6 +287,12 @@ class CADReToPolySettings(bpy.types.PropertyGroup):
         self.stat_tris = stats["tris"]
         self.stat_ngons = stats["ngons"]
         self.stat_non_manifold = stats["non_manifold"]
+        self.stat_model_status = stats.get("model_status", "")
+        self.stat_winding_flips = stats.get("inconsistent_winding_edges", 0)
+        self.stat_val_ok = stats.get("val_ok", 0)
+        self.stat_val_recovered = stats.get("val_recovered", 0)
+        self.stat_val_degraded = stats.get("val_degraded", 0)
+        self.stat_val_failed = stats.get("val_failed", 0)
 
 
 classes = (

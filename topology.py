@@ -720,22 +720,151 @@ def _segment_is_visible(p_a, p_b, poly_loops):
     return True
 
 
+def plan_outer_edge_subdivisions_2d(
+    outer_edges_pts,
+    holes_pts,
+    outer_is_line,
+    existing_segs,
+    max_subdiv_per_edge=6,
+):
+    """
+    Geometry-aware outer-edge subdivision planner for arbitrary M-sided planar
+    faces containing 1 or more inner extrusions/holes (works for rectangles,
+    trapezoids, triangles, pentagons, hexagons, mixed curved+straight outer
+    boundaries, and multi-hole plates).
+
+    Instead of relying on edge length alone, evaluates:
+      1. Inner boundary vertex projections onto each visible outer edge
+         (how many inner vertices actually face each outer edge).
+      2. Outer edge lengths & local clearance (prevents over-subdividing short
+         edges into high-aspect slivers).
+      3. Existing subdivisions on curved/neighboring outer edges.
+
+    Returns a list of target segment counts (one per outer edge, >= existing_segs).
+    """
+    m = len(outer_edges_pts)
+    if m == 0 or not holes_pts:
+        return list(existing_segs)
+
+    # Build outer boundary loop segments for visibility & projection
+    outer_loop = [seg[0] for seg in outer_edges_pts]
+    edge_lens = [_v2_len(_v2_sub(seg[1], seg[0])) for seg in outer_edges_pts]
+    edge_dirs = [_v2_norm(_v2_sub(seg[1], seg[0])) for seg in outer_edges_pts]
+    outer_ccw = signed_area_2d(outer_loop) > 0.0
+
+    # Inward normal for each outer edge (pointing into the planar face)
+    inward_norms = [
+        (-d[1], d[0]) if outer_ccw else (d[1], -d[0])
+        for d in edge_dirs
+    ]
+
+    # Project every inner hole vertex onto its best facing outer edge
+    facing_counts = [0] * m
+    min_dist_to_edge = [float("inf")] * m
+
+    for h_pts in holes_pts:
+        for p in h_pts:
+            best_k = -1
+            best_score = float("inf")
+            for k in range(m):
+                a, b = outer_edges_pts[k]
+                d = point_to_segment_dist_2d(p, a, b)
+                # Prefer edges that actually face `p` (p lies on inward side)
+                mid = _v2_lerp(a, b, 0.5)
+                to_p = _v2_norm(_v2_sub(p, mid))
+                align = _v2_dot(to_p, inward_norms[k])
+                if align < -0.15:
+                    continue
+                score = d / max(0.25, align + 0.35)
+                if score < best_score:
+                    best_score = score
+                    best_k = k
+            if best_k >= 0:
+                facing_counts[best_k] += 1
+                d_exact = point_to_segment_dist_2d(p, outer_edges_pts[best_k][0], outer_edges_pts[best_k][1])
+                if d_exact < min_dist_to_edge[best_k]:
+                    min_dist_to_edge[best_k] = d_exact
+
+    # Compute quality-aware target segments per outer straight edge
+    targets = list(existing_segs)
+    for k in range(m):
+        if not outer_is_line[k]:
+            continue
+        fc = facing_counts[k]
+        if fc <= 1:
+            continue
+
+        # Target segments based on facing inner density, capped by aspect-ratio guard:
+        # keep segment length >= 0.45 * min_dist_to_edge (prevents skinny slivers!)
+        clear_k = min_dist_to_edge[k] if min_dist_to_edge[k] < float("inf") else edge_lens[k]
+        max_by_aspect = max(1, int(edge_lens[k] / max(0.35 * clear_k, 1e-4)))
+        desired = max(1, min(fc, max_subdiv_per_edge, max_by_aspect))
+        targets[k] = max(targets[k], desired)
+
+    # For single-hole faces, never over-subdivide the outer boundary past the
+    # inner loop's vertex count (keeps n_in >= m_out so clean 1-to-1 / M-sector
+    # bridging always applies without forcing outer-to-inner step-downs).
+    if len(holes_pts) == 1:
+        total_inner = len(holes_pts[0])
+        while sum(targets) > total_inner:
+            # Trim 1 segment from the straight edge with the largest added subdivs
+            best_k = -1
+            best_excess = 0
+            for k in range(m):
+                if outer_is_line[k] and targets[k] > existing_segs[k]:
+                    excess = targets[k] - existing_segs[k]
+                    if excess > best_excess:
+                        best_excess = excess
+                        best_k = k
+            if best_k < 0:
+                break
+            targets[best_k] -= 1
+
+    return targets
+
+
+def _vertex_outward_normals_2d(pts):
+    """Returns approximate unit outward normal at each vertex of a closed 2D loop."""
+    n = len(pts)
+    ccw = signed_area_2d(pts) > 0.0
+    e_norms = []
+    for i in range(n):
+        d = _v2_norm(_v2_sub(pts[(i + 1) % n], pts[i]))
+        e_norms.append((d[1], -d[0]) if ccw else (-d[1], d[0]))
+    v_norms = []
+    for i in range(n):
+        v_norms.append(_v2_norm(_v2_add(e_norms[(i - 1) % n], e_norms[i])))
+    return v_norms
+
+
+def _vertex_corner_sharpness_2d(pts):
+    """Returns corner sharpness in [0, 2] at each vertex (0=straight, 1=90deg, 2=180deg)."""
+    n = len(pts)
+    sharp = []
+    for i in range(n):
+        d_prev = _v2_norm(_v2_sub(pts[i], pts[(i - 1) % n]))
+        d_next = _v2_norm(_v2_sub(pts[(i + 1) % n], pts[i]))
+        sharp.append(1.0 - _v2_dot(d_prev, d_next))
+    return sharp
+
+
 def bridge_ring_to_outer_polygon(patch, inner_r, outer_idx):
     """
     Generalized M-Sector Geometric Bridge (works for ANY M >= 3 outer polygon:
-    triangles, quads, pentagons, hexagons, chamfered/L-shaped/concave plates).
+    triangles, quads, trapezoids, pentagons, hexagons, chamfered/L-shaped plates).
 
-    Uses visibility-checked Dynamic Programming to assign each of the M outer
-    corners to a strictly monotonic anchor vertex on `inner_r` (when `n_in >= M`),
-    minimizing total ray length + sector imbalance, then bridges each sector
-    with quads / 3-to-1 step-downs.
+    Uses visibility-checked Dynamic Programming with topology-aware correspondence
+    scoring:
+      - Spatial distance
+      - Outward normal / ray direction alignment (avoids sheared/twisted quads)
+      - Corner preservation (aligns sharp inner corners with sharp outer corners)
+      - Sector balance
     """
     n_in = len(inner_r)
     m_out = len(outer_idx)
     if n_in < 3 or m_out < 3 or n_in < m_out:
         return False
 
-    # Align outer winding with inner winding
     a_in = signed_area_2d([patch.points[i] for i in inner_r])
     a_out = signed_area_2d([patch.points[i] for i in outer_idx])
     aligned_out = list(outer_idx)
@@ -746,16 +875,37 @@ def bridge_ring_to_outer_polygon(patch, inner_r, outer_idx):
     out_pts = [patch.points[i] for i in aligned_out]
     boundary_loops = [in_pts, out_pts]
 
-    # Precompute visibility-filtered squared distance cost matrix [m_out][n_in]
+    in_norms = _vertex_outward_normals_2d(in_pts)
+    in_sharp = _vertex_corner_sharpness_2d(in_pts)
+    out_sharp = _vertex_corner_sharpness_2d(out_pts)
+
+    # Characteristic scale for normalizing distance vs direction/corner terms
+    char_len = max(1e-3, _polygon_perimeter_2d(out_pts) / m_out)
+    inv_char_sq = 1.0 / (char_len * char_len)
+
+    # Precompute topology-aware correspondence cost matrix [m_out][n_in]
     INF = 1e18
     cost_mat = [[INF] * n_in for _ in range(m_out)]
     for k in range(m_out):
         for i in range(n_in):
-            if _segment_is_visible(in_pts[i], out_pts[k], boundary_loops):
-                cost_mat[k][i] = _v2_len_sq(_v2_sub(out_pts[k], in_pts[i]))
+            if not _segment_is_visible(in_pts[i], out_pts[k], boundary_loops):
+                continue
+            ray = _v2_sub(out_pts[k], in_pts[i])
+            dist_sq = _v2_len_sq(ray)
+            ray_dir = _v2_norm(ray)
 
-    # Dynamic Programming over cyclic starting anchor `a0` for arbitrary M >= 3
-    # Limit start candidates to top-6 visible anchors (or all anchors for exact 1-to-1 match)
+            # 1. Normalized spatial distance
+            c_dist = dist_sq * inv_char_sq
+
+            # 2. Direction alignment with inner outward normal (penalizes sheared rays)
+            align = _v2_dot(in_norms[i], ray_dir)
+            c_dir = 1.5 * max(0.0, 1.0 - align)
+
+            # 3. Corner preservation bonus/penalty (sharp outer corners prefer sharp inner corners)
+            c_corner = 0.4 * abs(out_sharp[k] - in_sharp[i])
+
+            cost_mat[k][i] = c_dist + c_dir + c_corner
+
     vis_cands = sorted(
         [i for i in range(n_in) if cost_mat[0][i] < INF * 0.5],
         key=lambda i: cost_mat[0][i],
@@ -825,7 +975,7 @@ def bridge_ring_to_outer_polygon(patch, inner_r, outer_idx):
         sector_verts = [inner_r[(start + j) % n_in] for j in range(span + 1)]
         _bridge_sector_to_edge(patch, sector_verts, aligned_out[k], aligned_out[(k + 1) % m_out])
 
-    # Validate orientation & convexity of all newly created bridge faces
+    # Validate orientation, convexity, and minimum angle of all newly created bridge faces
     # For CCW inner ring (a_in > 0), outward quads (a0, a1, b1, b0) wind CW (negative area)
     sign_ref = -1.0 if a_in > 0.0 else 1.0
     for f in patch.faces[n_faces_before:]:
@@ -834,7 +984,11 @@ def bridge_ring_to_outer_polygon(patch, inner_r, outer_idx):
                 patch.points[f[0]], patch.points[f[1]],
                 patch.points[f[2]], patch.points[f[3]],
             )
-            if quad_signed_area_2d(p0, p1, p2, p3) * sign_ref <= 1e-8:
+            if (
+                quad_signed_area_2d(p0, p1, p2, p3) * sign_ref <= 1e-8
+                or not quad_is_strictly_convex_2d(p0, p1, p2, p3)
+                or quad_min_angle_deg_2d(p0, p1, p2, p3) < 12.0
+            ):
                 del patch.points[n_pts_before:]
                 del patch.faces[n_faces_before:]
                 return False
@@ -880,30 +1034,39 @@ def _merge_holes_into_simple_polygon(pts_lookup, outer_idx, hole_rings_idx):
 
     holes.sort(key=lambda item: item[0], reverse=True)
 
-    for _max_x, hole, h_right_pos in holes:
-        h_v = hole[h_right_pos]
-        hp = pts_lookup[h_v]
-
-        # Find closest mutually visible vertex on current `poly`
+    for h_i, (_max_x, hole, h_right_pos) in enumerate(holes):
+        # All obstacles = current outer poly + this hole + all remaining unmerged holes!
         poly_pts = [pts_lookup[i] for i in poly]
         hole_pts = [pts_lookup[i] for i in hole]
-        all_obs = [poly_pts, hole_pts]
+        other_holes_pts = [[pts_lookup[i] for i in oh] for _, oh, _ in holes[h_i + 1 :]]
+        all_obs = [poly_pts, hole_pts] + other_holes_pts
 
+        # First try from rightmost vertex of the hole; if blocked, search ALL hole vertices
+        # for the shortest unobstructed mutually visible bridge (never emit a crossing bridge!)
+        best_h_pos = -1
         best_p_pos = -1
         best_dist = float("inf")
-        for pi, pv in enumerate(poly):
-            pp = pts_lookup[pv]
-            d = _v2_len_sq(_v2_sub(pp, hp))
-            if d < best_dist and _segment_is_visible(hp, pp, all_obs):
-                best_dist = d
-                best_p_pos = pi
+
+        cand_h_positions = [h_right_pos] + [idx for idx in range(len(hole)) if idx != h_right_pos]
+        for h_pos in cand_h_positions:
+            h_v = hole[h_pos]
+            hp = pts_lookup[h_v]
+            for pi, pv in enumerate(poly):
+                pp = pts_lookup[pv]
+                d = _v2_len_sq(_v2_sub(pp, hp))
+                if d < best_dist and _segment_is_visible(hp, pp, all_obs):
+                    best_dist = d
+                    best_h_pos = h_pos
+                    best_p_pos = pi
+            if best_p_pos >= 0 and h_pos == h_right_pos:
+                break
 
         if best_p_pos < 0:
-            # Fallback: nearest vertex
-            best_p_pos = min(range(len(poly)), key=lambda pi: _v2_len_sq(_v2_sub(pts_lookup[poly[pi]], hp)))
+            # No unobstructed bridge exists -> fail cleanly instead of crossing edges!
+            return None
 
-        # Splice hole into poly at best_p_pos: poly[:p+1] + hole_rotated + [h_v, poly[p]] + poly[p+1:]
-        h_rot = hole[h_right_pos:] + hole[:h_right_pos]
+        h_v = hole[best_h_pos]
+        h_rot = hole[best_h_pos:] + hole[:best_h_pos]
         poly = poly[: best_p_pos + 1] + h_rot + [h_v, poly[best_p_pos]] + poly[best_p_pos + 1 :]
 
     return poly
@@ -971,22 +1134,23 @@ def _ear_clip_polygon_indices(pts_lookup, poly_idx):
             tris.append((i_prev, i_curr, i_next))
             verts.pop(best_i)
         else:
-            # Degenerate collinear ear fallback
-            found_col = False
+            # Only collapse zero-width bridge spikes (i_prev == i_next).
+            # NEVER pop a distinct collinear boundary vertex (that would drop a boundary
+            # edge and create a T-junction + an edge cutting across existing vertices!).
+            collapsed = False
             for i in range(n):
-                i_prev = verts[(i - 1) % n]
-                i_curr = verts[i]
-                i_next = verts[(i + 1) % n]
-                if abs(tri_signed_area_2d(pts_lookup[i_prev], pts_lookup[i_curr], pts_lookup[i_next])) <= 1e-9:
+                if verts[(i - 1) % n] == verts[(i + 1) % n]:
                     verts.pop(i)
-                    found_col = True
+                    collapsed = True
                     break
-            if not found_col:
-                break
+            if not collapsed:
+                return []
 
     if len(verts) == 3:
         if len(set(verts)) == 3:
             tris.append((verts[0], verts[1], verts[2]))
+    elif len(verts) > 3:
+        return []
     return tris
 
 
@@ -1055,7 +1219,11 @@ def partition_annulus_to_quads(patch, outer_idx, inner_rings_idx):
     into quality-paired quads + minimal triangles.
     """
     merged = _merge_holes_into_simple_polygon(patch.points, outer_idx, inner_rings_idx)
+    if not merged:
+        return False
     tris = _ear_clip_polygon_indices(patch.points, merged)
+    if not tris:
+        return False
     faces = pair_triangles_to_quads_2d(patch.points, tris)
     for f in faces:
         patch.add_face(f)
@@ -1232,6 +1400,7 @@ def evaluate_patch_quality(patch, expected_boundary_edges=None):
             interior_poles["6+"] += 1
 
     aspects = []
+    min_ang_global = 180.0
     min_area = float("inf")
     non_convex = 0
 
@@ -1242,6 +1411,9 @@ def evaluate_patch_quality(patch, expected_boundary_edges=None):
                 patch.points[f[2]], patch.points[f[3]],
             )
             aspects.append(quad_aspect_ratio_2d(p0, p1, p2, p3))
+            ang = quad_min_angle_deg_2d(p0, p1, p2, p3)
+            if ang < min_ang_global:
+                min_ang_global = ang
             area = abs(quad_signed_area_2d(p0, p1, p2, p3))
             if area < min_area:
                 min_area = area
@@ -1274,6 +1446,7 @@ def evaluate_patch_quality(patch, expected_boundary_edges=None):
         "interior_poles": interior_poles,
         "mean_quad_aspect": round(sum(aspects) / len(aspects), 3) if aspects else 0.0,
         "max_quad_aspect": round(max(aspects), 3) if aspects else 0.0,
+        "min_quad_angle": round(min_ang_global, 1) if aspects else 0.0,
         "min_face_area": round(min_area, 5) if min_area < float("inf") else 0.0,
         "edge_len_cv": round(edge_len_cv, 3),
         "non_convex_quads": non_convex,
@@ -1676,3 +1849,470 @@ def plan_dense_boundary_flat_patch(side_pts_list, relax_iters=8):
 
     adaptive_relax_planar_patch_2d(patch, max_iterations=max(6, relax_iters), damping=0.5)
     return patch
+
+
+
+# ---------------------------------------------------------------------------
+# Stage 6: Structured Quad-Core + Narrow Border Paving (Planar & Metric-UV)
+# ---------------------------------------------------------------------------
+
+def _delaunay_flip_border_tris_2d(pts, tris, fixed_edges, max_passes=12):
+    """
+    Multi-pass Delaunay edge-flipping on a 2D triangle list `tris`, strictly
+    preserving all edges in `fixed_edges` (both CAD boundaries and quad-core
+    boundary edges). Also eliminates zero-area collinear boundary slivers.
+    """
+    tris = list(tris)
+    if len(tris) < 2:
+        return tris
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    domain_area = max((max(xs) - min(xs)) * (max(ys) - min(ys)), 1e-6)
+    sliver_tol = 1e-7 * domain_area
+
+    for _ in range(max_passes):
+        edge_map = {}
+        for ti, (a, b, c) in enumerate(tris):
+            for u, v, opp in ((a, b, c), (b, c, a), (c, a, b)):
+                k = (u, v) if u < v else (v, u)
+                edge_map.setdefault(k, []).append((ti, opp))
+
+        flipped = set()
+        any_flipped = False
+        for (u, v), adj in list(edge_map.items()):
+            if len(adj) != 2 or (u, v) in fixed_edges:
+                continue
+            (t1, o1), (t2, o2) = adj
+            if t1 in flipped or t2 in flipped or o1 == o2:
+                continue
+
+            pu, pv, po1, po2 = pts[u], pts[v], pts[o1], pts[o2]
+            a1 = abs(tri_signed_area_2d(pu, pv, po1))
+            a2 = abs(tri_signed_area_2d(pu, pv, po2))
+            do_flip = False
+            if (a1 < sliver_tol and a2 >= sliver_tol) or (a2 < sliver_tol and a1 >= sliver_tol):
+                na1 = abs(tri_signed_area_2d(po1, po2, pu))
+                na2 = abs(tri_signed_area_2d(po1, po2, pv))
+                if na1 > sliver_tol and na2 > sliver_tol:
+                    do_flip = True
+            elif quad_is_strictly_convex_2d(pu, po1, pv, po2):
+                d_old = _v2_len_sq(_v2_sub(pu, pv))
+                d_new = _v2_len_sq(_v2_sub(po1, po2))
+                if d_new < 0.94 * d_old:
+                    do_flip = True
+
+            if do_flip:
+                t1_new = (o1, o2, u) if tri_signed_area_2d(po1, po2, pu) >= 0.0 else (o2, o1, u)
+                t2_new = (o2, o1, v) if tri_signed_area_2d(po2, po1, pv) >= 0.0 else (o1, o2, v)
+                tris[t1] = t1_new
+                tris[t2] = t2_new
+                flipped.add(t1)
+                flipped.add(t2)
+                any_flipped = True
+        if not any_flipped:
+            break
+
+    return tris
+
+
+def build_quad_core_patch_2d(
+    outer_pts,
+    holes_pts=(),
+    cell_size_u=None,
+    cell_size_v=None,
+    align_to_longest_edge=False,
+    relax_iters=6,
+    max_grid_cells=20,
+):
+    """
+    Structured Quad-Core + Narrow Border Paving for arbitrary trimmed 2D domains
+    (used for BOTH multi-edge planar CAD faces and physical-metric curved UV faces).
+
+    Eliminates ear-clipping radial fans, stretched cross-domain diagonals, and
+    irregular density by:
+      1. Emitting a regular, orthogonal, valence-4 quad grid strictly inside the
+         trimmed domain (aligned to CAD U/V curvature or longest straight edge).
+      2. Extracting simple, pinch-free quad-core boundary loop(s).
+      3. Triangulating ONLY the narrow 1-cell border strip(s) between the CAD
+         boundary and the quad-core perimeter, running isotropic Delaunay flips,
+         and pairing border triangles into quads.
+      4. Running constrained Laplacian relaxation on interior vertices (with all
+         CAD boundary vertices pinned) so edge lengths blend smoothly.
+
+    Returns `(patch, outer_idx, hole_indices_list)` or `None` if no interior
+    quad-core cell fits cleanly inside the domain.
+    """
+    if len(outer_pts) < 3 or abs(signed_area_2d(outer_pts)) < 1e-8:
+        return None
+
+    origin = (0.0, 0.0)
+    cos_a, sin_a = 1.0, 0.0
+    if align_to_longest_edge:
+        no = len(outer_pts)
+        best_len_sq = -1.0
+        best_dir = (1.0, 0.0)
+        for i in range(no):
+            d = _v2_sub(outer_pts[(i + 1) % no], outer_pts[i])
+            lsq = _v2_len_sq(d)
+            if lsq > best_len_sq:
+                best_len_sq = lsq
+                best_dir = d
+        if best_len_sq > 1e-10:
+            l = math.sqrt(best_len_sq)
+            cos_a, sin_a = best_dir[0] / l, best_dir[1] / l
+            origin = _polygon_centroid_2d(outer_pts)
+
+    def _to_local(p):
+        dx = p[0] - origin[0]
+        dy = p[1] - origin[1]
+        return (dx * cos_a + dy * sin_a, -dx * sin_a + dy * cos_a)
+
+    def _to_world(p):
+        return (
+            origin[0] + p[0] * cos_a - p[1] * sin_a,
+            origin[1] + p[0] * sin_a + p[1] * cos_a,
+        )
+
+    outer_loc = [_to_local(p) for p in outer_pts]
+    holes_loc = [[_to_local(p) for p in h] for h in holes_pts if len(h) >= 3]
+
+    xs = [p[0] for p in outer_loc]
+    ys = [p[1] for p in outer_loc]
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    span_x = x_max - x_min
+    span_y = y_max - y_min
+    if span_x < 1e-6 or span_y < 1e-6:
+        return None
+
+    edge_lens = []
+    for loop in [outer_loc] + holes_loc:
+        nl = len(loop)
+        for i in range(nl):
+            l = _v2_len(_v2_sub(loop[(i + 1) % nl], loop[i]))
+            if l > 1e-6:
+                edge_lens.append(l)
+    edge_lens.sort()
+    h_med = edge_lens[len(edge_lens) // 2] if edge_lens else (0.15 * min(span_x, span_y))
+
+    hu = float(cell_size_u) if (cell_size_u is not None and cell_size_u > 1e-6) else h_med
+    hv = float(cell_size_v) if (cell_size_v is not None and cell_size_v > 1e-6) else h_med
+
+    nx = max(3, min(max_grid_cells, int(round(span_x / max(hu, 1e-6)))))
+    ny = max(3, min(max_grid_cells, int(round(span_y / max(hv, 1e-6)))))
+    hu = span_x / nx
+    hv = span_y / ny
+    margin = 0.36 * min(hu, hv)
+
+    all_loops = [outer_loc] + holes_loc
+
+    def _pt_clear(pt):
+        if not point_in_polygon_2d(pt, outer_loc):
+            return False
+        for h in holes_loc:
+            if point_in_polygon_2d(pt, h):
+                return False
+        for loop in all_loops:
+            nl = len(loop)
+            for k in range(nl):
+                if point_to_segment_dist_2d(pt, loop[k], loop[(k + 1) % nl]) < margin:
+                    return False
+        return True
+
+    def _seg_clear(a, b):
+        for loop in all_loops:
+            nl = len(loop)
+            for k in range(nl):
+                if segments_properly_intersect_2d(a, b, loop[k], loop[(k + 1) % nl]):
+                    return False
+        return True
+
+    node_pos = {}
+    node_ok = {}
+    for j in range(ny + 1):
+        yv = y_min + hv * j
+        for i in range(nx + 1):
+            xv = x_min + hu * i
+            p = (xv, yv)
+            node_pos[(i, j)] = p
+            node_ok[(i, j)] = _pt_clear(p)
+
+    active_cells = set()
+    for j in range(ny):
+        for i in range(nx):
+            c00, c10, c11, c01 = (i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)
+            if not (node_ok[c00] and node_ok[c10] and node_ok[c11] and node_ok[c01]):
+                continue
+            p00, p10, p11, p01 = node_pos[c00], node_pos[c10], node_pos[c11], node_pos[c01]
+            mid = (0.25 * (p00[0] + p10[0] + p11[0] + p01[0]), 0.25 * (p00[1] + p10[1] + p11[1] + p01[1]))
+            if not point_in_polygon_2d(mid, outer_loc):
+                continue
+            if any(point_in_polygon_2d(mid, h) for h in holes_loc):
+                continue
+            if not (_seg_clear(p00, p10) and _seg_clear(p10, p11) and _seg_clear(p11, p01) and _seg_clear(p01, p00)):
+                continue
+            active_cells.add((i, j))
+
+    if not active_cells:
+        return None
+
+    def _boundary_directed_edges(cells):
+        directed = set()
+        for (i, j) in cells:
+            for a, b in (
+                ((i, j), (i + 1, j)),
+                ((i + 1, j), (i + 1, j + 1)),
+                ((i + 1, j + 1), (i, j + 1)),
+                ((i, j + 1), (i, j)),
+            ):
+                if (b, a) in directed:
+                    directed.remove((b, a))
+                else:
+                    directed.add((a, b))
+        return directed
+
+    for _ in range(16):
+        b_edges = _boundary_directed_edges(active_cells)
+        out_deg = {}
+        for a, _b in b_edges:
+            out_deg[a] = out_deg.get(a, 0) + 1
+        pinch_nodes = {n for n, d in out_deg.items() if d != 1}
+        if not pinch_nodes:
+            break
+        to_drop = set()
+        for pn in pinch_nodes:
+            pi, pj = pn
+            cands = [
+                c for c in ((pi, pj), (pi - 1, pj), (pi, pj - 1), (pi - 1, pj - 1))
+                if c in active_cells
+            ]
+            if cands:
+                cands.sort(key=lambda c: sum(
+                    1 for nb in ((c[0] + 1, c[1]), (c[0] - 1, c[1]), (c[0], c[1] + 1), (c[0], c[1] - 1))
+                    if nb in active_cells
+                ))
+                to_drop.add(cands[0])
+        if not to_drop:
+            break
+        active_cells -= to_drop
+        if not active_cells:
+            return None
+
+    b_edges = _boundary_directed_edges(active_cells)
+    if not b_edges:
+        return None
+
+    next_map = {a: b for a, b in b_edges}
+    visited_nodes = set()
+    core_loops_grid = []
+    for start in next_map:
+        if start in visited_nodes:
+            continue
+        loop = []
+        cur = start
+        while cur not in visited_nodes:
+            visited_nodes.add(cur)
+            loop.append(cur)
+            cur = next_map.get(cur)
+            if cur is None:
+                return None
+        if cur != start or len(loop) < 4:
+            return None
+        core_loops_grid.append(loop)
+
+    patch = PlanarPatch2D()
+    outer_idx = [patch.add_point(p, pin=True) for p in outer_loc]
+    hole_indices_list = []
+    for h_loc in holes_loc:
+        hole_indices_list.append([patch.add_point(p, pin=True) for p in h_loc])
+
+    grid_to_idx = {}
+    for (i, j) in sorted(active_cells):
+        corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
+        idxs = []
+        for c in corners:
+            if c not in grid_to_idx:
+                grid_to_idx[c] = patch.add_point(node_pos[c], pin=False)
+            idxs.append(grid_to_idx[c])
+        patch.add_face(tuple(idxs))
+
+    core_island_loops = []
+    core_cavity_loops = []
+    for gloop in core_loops_grid:
+        idx_loop = [grid_to_idx[c] for c in gloop]
+        area = signed_area_2d([patch.points[idx] for idx in idx_loop])
+        if area > 0.0:
+            core_island_loops.append(idx_loop)
+        else:
+            core_cavity_loops.append(idx_loop)
+
+    cavity_holes_map = {ci: [] for ci in range(len(core_cavity_loops))}
+    outer_border_holes = list(core_island_loops)
+    for h_idx in hole_indices_list:
+        h_pt = patch.points[h_idx[0]]
+        assigned = False
+        for ci, cav in enumerate(core_cavity_loops):
+            cav_pts = [patch.points[idx] for idx in cav]
+            if point_in_polygon_2d(h_pt, cav_pts):
+                cavity_holes_map[ci].append(h_idx)
+                assigned = True
+                break
+        if not assigned:
+            outer_border_holes.append(h_idx)
+
+    regions = [(outer_idx, outer_border_holes)]
+    for ci, cav in enumerate(core_cavity_loops):
+        regions.append((list(reversed(cav)), cavity_holes_map[ci]))
+
+    fixed_edges = set()
+    for loop in [outer_idx] + hole_indices_list + core_island_loops + core_cavity_loops:
+        nl = len(loop)
+        for k in range(nl):
+            a, b = loop[k], loop[(k + 1) % nl]
+            fixed_edges.add((a, b) if a < b else (b, a))
+
+    for reg_outer, reg_holes in regions:
+        if reg_holes:
+            merged_cycle = _merge_holes_into_simple_polygon(patch.points, reg_outer, reg_holes)
+            if not merged_cycle:
+                return None
+        else:
+            merged_cycle = list(reg_outer)
+            if signed_area_2d([patch.points[i] for i in merged_cycle]) < 0.0:
+                merged_cycle.reverse()
+        border_tris = _ear_clip_polygon_indices(patch.points, merged_cycle)
+        if not border_tris:
+            return None
+        border_tris = _delaunay_flip_border_tris_2d(patch.points, border_tris, fixed_edges, max_passes=12)
+        border_faces = pair_triangles_to_quads_2d(patch.points, border_tris)
+        for bf in border_faces:
+            patch.add_face(bf)
+
+    # Strict pre-relaxation integrity gate: reject any crossing edges, T-junctions,
+    # duplicate faces, or inverted elements before accepting!
+    ok_pre, _ = validate_patch_topology_2d(patch)
+    if not ok_pre:
+        return None
+
+    if relax_iters > 0:
+        saved_pts = list(patch.points)
+        adaptive_relax_planar_patch_2d(patch, max_iterations=relax_iters, damping=0.45)
+        ok_post, _ = validate_patch_topology_2d(patch)
+        if not ok_post:
+            patch.points = saved_pts
+
+    if align_to_longest_edge:
+        patch.points = [_to_world(p) for p in patch.points]
+
+    return patch, outer_idx, hole_indices_list
+
+
+def validate_patch_topology_2d(patch):
+    """
+    Strict 2D mesh-integrity gate for a `PlanarPatch2D`.
+    Checks:
+      1. No non-manifold edges (edge shared by > 2 faces).
+      2. No duplicate/overlapping faces (same canonical vertex set).
+      3. No degenerate or inverted faces (all areas > 1e-8, all quads convex).
+      4. No proper edge-edge intersections between non-adjacent edges.
+      5. No T-junctions (vertex lying strictly inside a non-incident edge).
+    Returns `(is_valid: bool, issues: dict)`.
+    """
+    pts = patch.points
+    faces = patch.faces
+    if not faces:
+        return False, {"reason": "empty"}
+
+    edge_counts = {}
+    seen_faces = set()
+    dup_faces = 0
+    bad_faces = 0
+
+    for f in faces:
+        nf = len(f)
+        if nf < 3 or len(set(f)) != nf:
+            bad_faces += 1
+            continue
+        fk = frozenset(f)
+        if fk in seen_faces:
+            dup_faces += 1
+        else:
+            seen_faces.add(fk)
+
+        f_pts = [pts[i] for i in f]
+        if signed_area_2d(f_pts) <= 1e-8:
+            bad_faces += 1
+        elif nf == 4 and not quad_is_strictly_convex_2d(f_pts[0], f_pts[1], f_pts[2], f_pts[3]):
+            bad_faces += 1
+
+        for k in range(nf):
+            a, b = f[k], f[(k + 1) % nf]
+            ek = (a, b) if a < b else (b, a)
+            edge_counts[ek] = edge_counts.get(ek, 0) + 1
+
+    non_man = sum(1 for c in edge_counts.values() if c > 2)
+    edges = list(edge_counts.keys())
+
+    # Edge-edge proper intersection check (AABB-pruned)
+    intersections = 0
+    e_aabbs = []
+    for a, b in edges:
+        pa, pb = pts[a], pts[b]
+        e_aabbs.append((
+            min(pa[0], pb[0]), max(pa[0], pb[0]),
+            min(pa[1], pb[1]), max(pa[1], pb[1]),
+        ))
+
+    n_e = len(edges)
+    for i in range(n_e):
+        a1, b1 = edges[i]
+        ax0, ax1, ay0, ay1 = e_aabbs[i]
+        pa1, pb1 = pts[a1], pts[b1]
+        for j in range(i + 1, n_e):
+            a2, b2 = edges[j]
+            if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
+                continue
+            bx0, bx1, by0, by1 = e_aabbs[j]
+            if ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0:
+                continue
+            if segments_properly_intersect_2d(pa1, pb1, pts[a2], pts[b2]):
+                intersections += 1
+
+    # T-junction check: any used vertex lying strictly inside a non-incident edge
+    t_juncs = 0
+    used_verts = set()
+    for a, b in edges:
+        used_verts.add(a)
+        used_verts.add(b)
+    for i in range(n_e):
+        a, b = edges[i]
+        pa, pb = pts[a], pts[b]
+        ab = _v2_sub(pb, pa)
+        len_sq = _v2_len_sq(ab)
+        if len_sq < 1e-10:
+            continue
+        elen = math.sqrt(len_sq)
+        tol = max(1e-5, 1e-4 * elen)
+        ax0, ax1, ay0, ay1 = e_aabbs[i]
+        for vi in used_verts:
+            if vi == a or vi == b:
+                continue
+            pv = pts[vi]
+            if pv[0] < ax0 - tol or pv[0] > ax1 + tol or pv[1] < ay0 - tol or pv[1] > ay1 + tol:
+                continue
+            t = _v2_dot(_v2_sub(pv, pa), ab) / len_sq
+            if 0.01 < t < 0.99:
+                proj = (pa[0] + ab[0] * t, pa[1] + ab[1] * t)
+                if _v2_len(_v2_sub(pv, proj)) < tol:
+                    t_juncs += 1
+
+    issues = {
+        "non_manifold": non_man,
+        "duplicate_faces": dup_faces,
+        "bad_faces": bad_faces,
+        "intersections": intersections,
+        "t_junctions": t_juncs,
+    }
+    ok = (non_man == 0 and dup_faces == 0 and bad_faces == 0 and intersections == 0 and t_juncs == 0)
+    return ok, issues

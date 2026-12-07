@@ -14,7 +14,11 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         layout = self.layout
         props = context.scene.cadretopoly
         has_cache = mesher.get_cached_shape() is not None
-        in_live_preview = has_cache and not props.is_confirmed
+        preview_exists = bool(
+            mesher.get_preview_object_name()
+            and bpy.data.objects.get(mesher.get_preview_object_name()) is not None
+        )
+        in_live_preview = has_cache and not props.is_confirmed and preview_exists
 
         # --- Section 1: CAD Import ---
         box = layout.box()
@@ -24,38 +28,47 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
         if has_cache and props.cached_filepath:
             if in_live_preview:
                 box.label(text=f"Live Preview: {props.cached_filepath}", icon='REC')
-            else:
+            elif props.is_confirmed:
                 box.label(text=f"Confirmed: {props.cached_filepath}", icon='CHECKMARK')
+            else:
+                box.label(text=f"Cached (Preview Removed): {props.cached_filepath}", icon='INFO')
 
-        # --- Section 2: Live Retopo Controls & Confirm ---
+        # --- Section 2: Artist-Oriented Retopo Controls ---
         box = layout.box()
-        box.label(text="2. Retopo Resolution (Live)", icon='MOD_REMESH')
+        hdr = box.row(align=True)
+        hdr.label(text="2. Retopo Controls (Live)", icon='MOD_REMESH')
+        hdr.operator("cadretopoly.reset_defaults", text="", icon='LOOP_BACK')
 
         col = box.column(align=True)
-        col.label(text="Fillets:")
+        col.label(text="Density & Fillets:")
+        col.prop(props, "curve_resolution")
         col.prop(props, "fillet_segments")
         col.prop(props, "fillet_proportional")
         col.prop(props, "fillet_max_radius")
 
-        box.separator(factor=0.5)
+        box.separator(factor=0.4)
         col = box.column(align=True)
-        col.label(text="Non-Fillet Curves:")
-        col.prop(props, "curve_resolution")
-
-        box.separator(factor=0.5)
-        col = box.column(align=True)
-        col.label(text="Surfaces & Normals:")
+        col.label(text="Surfaces & Shading:")
         col.prop(props, "flat_face_mode", text="")
         if props.flat_face_mode in ('TOPOLOGY_QUAD', 'PLANAR_QUAD'):
             col.prop(props, "balance_flat_loops")
-            col.prop(props, "enable_stepdown")
-            col.prop(props, "relax_iterations")
-        col.prop(props, "hole_collar")
-        if props.hole_collar:
-            col.prop(props, "hole_collar_width")
-            col.prop(props, "hole_collar_rings")
         col.prop(props, "transfer_normals")
         col.prop(props, "scale_factor")
+
+        # Collapsible Advanced Drawer
+        box.separator(factor=0.3)
+        adv_icon = 'DISCLOSURE_TRI_DOWN' if props.show_advanced else 'DISCLOSURE_TRI_RIGHT'
+        box.prop(props, "show_advanced", text="Advanced", icon=adv_icon, emboss=False)
+        if props.show_advanced:
+            adv = box.box().column(align=True)
+            adv.prop(props, "surface_dev_tolerance")
+            if props.flat_face_mode in ('TOPOLOGY_QUAD', 'PLANAR_QUAD'):
+                adv.prop(props, "enable_stepdown")
+                adv.prop(props, "relax_iterations")
+                adv.prop(props, "hole_collar")
+                if props.hole_collar:
+                    adv.prop(props, "hole_collar_width")
+                    adv.prop(props, "hole_collar_rings")
 
         box.separator(factor=0.6)
         action_row = box.row()
@@ -103,10 +116,40 @@ class CADRETOPOLY_PT_main(bpy.types.Panel):
             sub.label(
                 text=f"Mesh: {props.stat_quads} Quads | {props.stat_ngons} N-gons | {props.stat_tris} Tris"
             )
-            open_icon = 'CHECKMARK' if props.stat_non_manifold == 0 else 'ERROR'
+            status_map = {
+                "VALID_CLOSED_SOLID": ("Closed Solid", 'CHECKMARK'),
+                "VALID_OPEN_SHELL": ("Open Shell", 'INFO'),
+                "CRACKED": ("Cracked", 'ERROR'),
+                "T_JUNCTIONS": ("T-Junctions", 'ERROR'),
+                "SELF_INTERSECTING": ("Self-Intersecting", 'ERROR'),
+                "NON_MANIFOLD": ("Non-Manifold", 'ERROR'),
+            }
+            status_label, status_icon = status_map.get(
+                props.stat_model_status,
+                ("OK" if props.stat_non_manifold == 0 else "Check Edges",
+                 'CHECKMARK' if props.stat_non_manifold == 0 else 'ERROR'),
+            )
+            if props.stat_winding_flips > 0:
+                status_icon = 'ERROR'
+                status_text = f"{status_label} | Flips: {props.stat_winding_flips}"
+            elif props.stat_non_manifold > 0:
+                status_text = f"{status_label} | Issues: {props.stat_non_manifold}"
+            else:
+                status_text = f"{status_label} | Verts: {props.stat_verts}"
+            sub.label(text=status_text, icon=status_icon)
+
+            if props.stat_val_failed > 0:
+                val_icon = 'ERROR'
+            elif props.stat_val_degraded > 0:
+                val_icon = 'INFO'
+            else:
+                val_icon = 'CHECKMARK'
             sub.label(
-                text=f"Verts: {props.stat_verts} | Open Edges: {props.stat_non_manifold}",
-                icon=open_icon,
+                text=(
+                    f"Val: {props.stat_val_ok} OK | {props.stat_val_recovered} Rec | "
+                    f"{props.stat_val_degraded} Deg | {props.stat_val_failed} Fail"
+                ),
+                icon=val_icon,
             )
 
         col = box.column(align=True)

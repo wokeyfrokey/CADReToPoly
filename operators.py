@@ -21,26 +21,48 @@ class CADRETOPOLY_OT_import_step(bpy.types.Operator, ImportHelper):
     )
 
     def execute(self, context):
-        from OCP.STEPControl import STEPControl_Reader
-        from OCP.IFSelect import IFSelect_RetDone
-
-        reader = STEPControl_Reader()
-        if reader.ReadFile(self.filepath) != IFSelect_RetDone:
-            self.report({'ERROR'}, f"Failed to read STEP file: {self.filepath}")
+        if not self.filepath or not os.path.isfile(self.filepath):
+            self.report({'ERROR'}, f"STEP file not found: {self.filepath}")
             return {'CANCELLED'}
 
-        reader.TransferRoots()
-        shape = reader.OneShape()
+        try:
+            from OCP.STEPControl import STEPControl_Reader
+            from OCP.IFSelect import IFSelect_RetDone
+
+            reader = STEPControl_Reader()
+            if reader.ReadFile(self.filepath) != IFSelect_RetDone:
+                self.report({'ERROR'}, f"Failed to read STEP file: {self.filepath}")
+                return {'CANCELLED'}
+
+            n_roots = reader.TransferRoots()
+            shape = reader.OneShape()
+            if n_roots <= 0 or shape is None or shape.IsNull():
+                self.report({'ERROR'}, f"STEP file contains no valid CAD geometry: {os.path.basename(self.filepath)}")
+                return {'CANCELLED'}
+        except Exception as exc:
+            self.report({'ERROR'}, f"OCCT failed to load STEP file: {exc}")
+            return {'CANCELLED'}
 
         props = context.scene.cadretopoly
         base_name = os.path.splitext(os.path.basename(self.filepath))[0] or "CADReToPoly"
 
-        if context.mode != 'OBJECT':
+        if context.active_object is not None and context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
         # Build live non-destructive Math-to-Quad preview
         mesh = bpy.data.meshes.new(f"{base_name}_LivePreview_Mesh")
-        stats = mesher.build_retopo_mesh(shape, mesh, props.to_mesher_params())
+        try:
+            stats = mesher.build_retopo_mesh(shape, mesh, props.to_mesher_params())
+        except Exception as exc:
+            bpy.data.meshes.remove(mesh)
+            self.report({'ERROR'}, f"Retopology failed: {exc}")
+            return {'CANCELLED'}
+
+        total_cad_faces = stats["cad_flat"] + stats["cad_fillet"] + stats["cad_curved"]
+        if total_cad_faces == 0:
+            bpy.data.meshes.remove(mesh)
+            self.report({'WARNING'}, "STEP file contains no surface/solid faces to retopologize.")
+            return {'CANCELLED'}
 
         obj = bpy.data.objects.new(f"{base_name}_LivePreview", mesh)
         context.collection.objects.link(obj)
@@ -55,12 +77,17 @@ class CADRETOPOLY_OT_import_step(bpy.types.Operator, ImportHelper):
         props.is_confirmed = False
         props.store_stats(stats)
 
+        has_issues = (
+            stats.get("val_failed", 0) > 0
+            or stats.get("unexpected_open_edges", 0) > 0
+            or stats.get("inconsistent_winding_edges", 0) > 0
+        )
         msg = (
-            f"Live Preview ready — Quads: {stats['quads']}, N-gons: {stats['ngons']}, "
-            f"Tris: {stats['tris']}. Adjust sliders, then click Confirm Retopologize."
+            f"Live Preview ready — Quads: {stats['quads']}, Tris: {stats['tris']}, "
+            f"N-gons: {stats['ngons']} | Status: {stats.get('model_status', 'OK')}."
         )
         print(f"[CADReToPoly] {msg}")
-        self.report({'INFO'}, msg)
+        self.report({'WARNING'} if has_issues else {'INFO'}, msg)
         return {'FINISHED'}
 
 
@@ -85,7 +112,7 @@ class CADRETOPOLY_OT_confirm_retopo(bpy.types.Operator):
         props = context.scene.cadretopoly
         base_name = os.path.splitext(os.path.basename(mesher.get_cached_filepath()))[0] or "CADReToPoly"
 
-        if context.mode != 'OBJECT':
+        if context.active_object is not None and context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
         preview_obj = bpy.data.objects.get(mesher.get_preview_object_name())
@@ -123,14 +150,19 @@ class CADRETOPOLY_OT_new_preview(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         props = context.scene.cadretopoly
-        return mesher.get_cached_shape() is not None and props.is_confirmed
+        has_shape = mesher.get_cached_shape() is not None
+        preview_exists = bool(
+            mesher.get_preview_object_name()
+            and bpy.data.objects.get(mesher.get_preview_object_name()) is not None
+        )
+        return has_shape and (props.is_confirmed or not preview_exists)
 
     def execute(self, context):
         shape = mesher.get_cached_shape()
         props = context.scene.cadretopoly
         base_name = os.path.splitext(os.path.basename(mesher.get_cached_filepath()))[0] or "CADReToPoly"
 
-        if context.mode != 'OBJECT':
+        if context.active_object is not None and context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
         mesh = bpy.data.meshes.new(f"{base_name}_LivePreview_Mesh")
@@ -292,13 +324,30 @@ class CADRETOPOLY_OT_export_debug_csv(bpy.types.Operator, ExportHelper):
 
     def execute(self, context):
         props = context.scene.cadretopoly
-        out_path = mesher.write_debug_csv(
-            self.filepath,
-            mesher.get_cached_filepath(),
-            props.to_mesher_params(),
-            mesher.get_last_stats(),
-        )
+        try:
+            out_path = mesher.write_debug_csv(
+                self.filepath,
+                mesher.get_cached_filepath(),
+                props.to_mesher_params(),
+                mesher.get_last_stats(),
+            )
+        except OSError as exc:
+            self.report({'ERROR'}, f"Failed to save Debug CSV: {exc}")
+            return {'CANCELLED'}
         self.report({'INFO'}, f"Debug CSV saved: {out_path}")
+        return {'FINISHED'}
+
+
+class CADRETOPOLY_OT_reset_defaults(bpy.types.Operator):
+    """Controller: reset all retopology settings to recommended defaults."""
+    bl_idname = "cadretopoly.reset_defaults"
+    bl_label = "Reset Defaults"
+    bl_description = "Reset all retopology parameters back to their recommended defaults"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        context.scene.cadretopoly.reset_to_defaults(context)
+        self.report({'INFO'}, "CADReToPoly settings reset to defaults.")
         return {'FINISHED'}
 
 
@@ -306,6 +355,7 @@ classes = (
     CADRETOPOLY_OT_import_step,
     CADRETOPOLY_OT_confirm_retopo,
     CADRETOPOLY_OT_new_preview,
+    CADRETOPOLY_OT_reset_defaults,
     CADRETOPOLY_OT_select_by_type,
     CADRETOPOLY_OT_toggle_wireframe,
     CADRETOPOLY_OT_toggle_split_normals,

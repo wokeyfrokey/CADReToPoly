@@ -7,7 +7,7 @@ tagline = "Math-to-quad retopology for CAD STEP files"
 maintainer = "wokeyfrokey"
 type = "add-on"
 
-blender_version_min = "4.2.0"
+blender_version_min = "5.0.0"
 license = ["SPDX:GPL-3.0-or-later"]
 platforms = ["windows-x64"]
 
@@ -17,7 +17,7 @@ wheels = [
 ]
 
 [permissions]
-files = "Import .STEP CAD files from disk"
+files = "Import .STEP CAD files and export diagnostic CSV reports"
 
 [build]
 paths_exclude_pattern = [
