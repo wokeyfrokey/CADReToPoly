@@ -26,6 +26,7 @@ Architecture (OCCT-independent, pure 2D/3D math):
        rejecting poor candidates and recording full decision traces.
 """
 
+import bisect
 import math
 from dataclasses import dataclass, field
 
@@ -2202,6 +2203,17 @@ def build_quad_core_patch_2d(
         if not ok_post:
             patch.points = saved_pts
 
+    # Closed-loop singularity resolution & pinch-aware eased refinement
+    # (no-op if patch is already clean; strictly gated by validate_patch_topology_2d)
+    try:
+        from . import refinement as _refinement
+    except ImportError:
+        import refinement as _refinement
+    import sys as _sys
+    _refinement.refine_patch_convergence_2d(
+        patch, _sys.modules[__name__], max_iters=3, easing_mode="smootherstep"
+    )
+
     if align_to_longest_edge:
         patch.points = [_to_world(p) for p in patch.points]
 
@@ -2252,41 +2264,47 @@ def validate_patch_topology_2d(patch):
             edge_counts[ek] = edge_counts.get(ek, 0) + 1
 
     non_man = sum(1 for c in edge_counts.values() if c > 2)
+    # Sweep-and-prune 2D edge-edge intersection & T-junction checks
     edges = list(edge_counts.keys())
+    used_verts = sorted({vi for a, b in edges for vi in (a, b)})
+    xs_u = [pts[vi][0] for vi in used_verts]
+    ys_u = [pts[vi][1] for vi in used_verts]
+    ax = 0 if (max(xs_u) - min(xs_u)) >= (max(ys_u) - min(ys_u)) else 1
+    ax1_i = 1 - ax
 
-    # Edge-edge proper intersection check (AABB-pruned)
-    intersections = 0
-    e_aabbs = []
+    edge_recs = []
     for a, b in edges:
         pa, pb = pts[a], pts[b]
-        e_aabbs.append((
-            min(pa[0], pb[0]), max(pa[0], pb[0]),
-            min(pa[1], pb[1]), max(pa[1], pb[1]),
-        ))
+        alo = pa[ax] if pa[ax] <= pb[ax] else pb[ax]
+        ahi = pb[ax] if pa[ax] <= pb[ax] else pa[ax]
+        blo = pa[ax1_i] if pa[ax1_i] <= pb[ax1_i] else pb[ax1_i]
+        bhi = pb[ax1_i] if pa[ax1_i] <= pb[ax1_i] else pa[ax1_i]
+        edge_recs.append((alo, ahi, blo, bhi, a, b))
+    edge_recs.sort(key=lambda r: r[0])
 
-    n_e = len(edges)
+    intersections = 0
+    n_e = len(edge_recs)
     for i in range(n_e):
-        a1, b1 = edges[i]
-        ax0, ax1, ay0, ay1 = e_aabbs[i]
+        ax0, ax1, ay0, ay1, a1, b1 = edge_recs[i]
         pa1, pb1 = pts[a1], pts[b1]
         for j in range(i + 1, n_e):
-            a2, b2 = edges[j]
+            bx0, bx1, by0, by1, a2, b2 = edge_recs[j]
+            if bx0 > ax1:
+                break
             if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
                 continue
-            bx0, bx1, by0, by1 = e_aabbs[j]
-            if ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0:
+            if ay1 < by0 or by1 < ay0:
                 continue
             if segments_properly_intersect_2d(pa1, pb1, pts[a2], pts[b2]):
                 intersections += 1
 
-    # T-junction check: any used vertex lying strictly inside a non-incident edge
+    # T-junction check via bisect on sweep-axis-sorted used vertices
+    sorted_v = sorted((pts[vi][ax], vi) for vi in used_verts)
+    v_keys = [item[0] for item in sorted_v]
+    n_v = len(sorted_v)
+
     t_juncs = 0
-    used_verts = set()
-    for a, b in edges:
-        used_verts.add(a)
-        used_verts.add(b)
-    for i in range(n_e):
-        a, b = edges[i]
+    for ax0, ax1, ay0, ay1, a, b in edge_recs:
         pa, pb = pts[a], pts[b]
         ab = _v2_sub(pb, pa)
         len_sq = _v2_len_sq(ab)
@@ -2294,12 +2312,15 @@ def validate_patch_topology_2d(patch):
             continue
         elen = math.sqrt(len_sq)
         tol = max(1e-5, 1e-4 * elen)
-        ax0, ax1, ay0, ay1 = e_aabbs[i]
-        for vi in used_verts:
+        k = bisect.bisect_left(v_keys, ax0 - tol)
+        end_k = ax1 + tol
+        while k < n_v and v_keys[k] <= end_k:
+            _, vi = sorted_v[k]
+            k += 1
             if vi == a or vi == b:
                 continue
             pv = pts[vi]
-            if pv[0] < ax0 - tol or pv[0] > ax1 + tol or pv[1] < ay0 - tol or pv[1] > ay1 + tol:
+            if pv[ax1_i] < ay0 - tol or pv[ax1_i] > ay1 + tol:
                 continue
             t = _v2_dot(_v2_sub(pv, pa), ab) / len_sq
             if 0.01 < t < 0.99:

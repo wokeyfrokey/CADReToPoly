@@ -30,6 +30,7 @@ from OCP.gp import gp_Pnt, gp_Vec
 from .classifier import classify_shape_with_map, _edge_midpoint_key
 from . import analysis
 from . import edge_registry
+from . import refinement
 from . import topology
 from . import validation
 
@@ -45,6 +46,7 @@ _SHAPE_CACHE = {
     "preview_object_name": "",
     "retopo_object_name": "",
     "last_stats": None,
+    "classified_cache": None,
 }
 
 
@@ -53,6 +55,7 @@ def set_cached_shape(shape, filepath, preview_object_name="", retopo_object_name
     _SHAPE_CACHE["filepath"] = filepath
     _SHAPE_CACHE["preview_object_name"] = preview_object_name
     _SHAPE_CACHE["retopo_object_name"] = retopo_object_name
+    _SHAPE_CACHE["classified_cache"] = None
 
 
 def get_cached_shape():
@@ -685,12 +688,23 @@ def _extract_face_wires(face, sampled_buckets):
                     edge_runs.append((edge, verts))
             wexp.Next()
 
-        # Also check first edge orientation against second edge if needed
+        # Ensure first two edges meet head-to-tail, then propagate head-to-tail across remaining runs
         if len(edge_runs) >= 2:
             e0, v0 = edge_runs[0]
             e1, v1 = edge_runs[1]
-            if v0[-1] != v1[0] and v0[0] == v1[0]:
-                edge_runs[0] = (e0, list(reversed(v0)))
+            if v0[-1] != v1[0]:
+                if v0[0] == v1[0]:
+                    edge_runs[0] = (e0, list(reversed(v0)))
+                elif v0[0] == v1[-1]:
+                    edge_runs[0] = (e0, list(reversed(v0)))
+                    edge_runs[1] = (e1, list(reversed(v1)))
+                elif v0[-1] == v1[-1]:
+                    edge_runs[1] = (e1, list(reversed(v1)))
+            for idx in range(2, len(edge_runs)):
+                ei, vi = edge_runs[idx]
+                prev_end = edge_runs[idx - 1][1][-1]
+                if vi[0] != prev_end and vi[-1] == prev_end:
+                    edge_runs[idx] = (ei, list(reversed(vi)))
 
         return edge_runs
 
@@ -721,12 +735,33 @@ def _runs_to_loop(edge_runs):
     return loop
 
 
+def _unwrap_uv_chain_to_ref(uvs, ref_uv, pu, pv):
+    """Shifts a 2D UV list by integer multiples of `(pu, pv)` so `uvs[0]` meets `ref_uv` continuously."""
+    if not uvs or (pu <= 0.0 and pv <= 0.0):
+        return uvs
+    du = round((ref_uv[0] - uvs[0][0]) / pu) * pu if pu > 0.0 else 0.0
+    dv = round((ref_uv[1] - uvs[0][1]) / pv) * pv if pv > 0.0 else 0.0
+    if abs(du) > 1e-9 or abs(dv) > 1e-9:
+        return [(u + du, v + dv) for (u, v) in uvs]
+    return uvs
+
+
 def _runs_to_loop_with_uvs(edge_runs, face):
-    """Flattens a wire's edge runs into parallel lists of (BMVert, (u, v))."""
+    """
+    Flattens a wire's edge runs into parallel lists of (BMVert, (u, v)),
+    continuously unwrapping periodic `0 / 2pi` UV jumps between consecutive
+    edges on Cylinder/Cone/Sphere/Torus faces so 2D UV loops never fold!
+    """
+    surf = BRepAdaptor_Surface(face, True)
+    pu = surf.UPeriod() if surf.IsUPeriodic() else 0.0
+    pv = surf.VPeriod() if surf.IsVPeriodic() else 0.0
+
     verts_out = []
     uvs_out = []
     for edge, verts in edge_runs:
         uvs = _sample_edge_uvs_matching_verts(edge, face, verts)
+        if uvs_out and (pu > 0.0 or pv > 0.0):
+            uvs = _unwrap_uv_chain_to_ref(uvs, uvs_out[-1], pu, pv)
         for v, uv in zip(verts, uvs):
             if not verts_out or verts_out[-1] != v:
                 verts_out.append(v)
@@ -764,33 +799,42 @@ def _make_bm_face(bm, verts, cat_slot, cad_idx, cad_idx_layer, target_normal=Non
     return f
 
 
-def _dissolve_coplanar_interior_edges(bm, faces):
+def _dissolve_coplanar_interior_edges(bm, faces, cad_idx=None, cad_idx_layer=None, plane_n=None):
     """
     Merges adjacent triangles belonging to the same flat face into minimal
     clean N-gons (e.g. a plate with 1 bolt hole becomes just 2 clean N-gons).
+    Tracks newly merged faces via `cad_idx_layer` so dissolution continues past
+    the first triangle pair instead of stopping at concave boomerang quads!
     """
-    face_set = set(faces)
+    face_set = {f for f in faces if f.is_valid}
     if len(face_set) <= 1:
         return
 
-    # Collect interior edges shared by two faces in this flat patch
-    interior_edges = []
-    seen = set()
-    for f in list(face_set):
-        if not f.is_valid:
-            continue
-        for e in f.edges:
-            if e in seen:
-                continue
-            seen.add(e)
-            if len(e.link_faces) == 2 and e.link_faces[0] in face_set and e.link_faces[1] in face_set:
-                interior_edges.append(e)
+    def _refresh_face_set():
+        if cad_idx is not None and cad_idx_layer is not None:
+            return {f for f in bm.faces if f.is_valid and f[cad_idx_layer] == cad_idx}
+        return {f for f in face_set if f.is_valid}
 
-    # Greedily dissolve interior edges in multiple passes until no more safe merges exist
+    # Greedily dissolve safe interior edges until no more valid coplanar merges remain
     changed = True
     while changed:
         changed = False
-        for e in list(interior_edges):
+        face_set = _refresh_face_set()
+        if len(face_set) <= 1:
+            break
+
+        # Collect current interior edges shared strictly by two distinct faces of this CAD face
+        interior_edges = []
+        seen = set()
+        for f in face_set:
+            for e in f.edges:
+                if e in seen:
+                    continue
+                seen.add(e)
+                if len(e.link_faces) == 2 and e.link_faces[0] in face_set and e.link_faces[1] in face_set:
+                    interior_edges.append(e)
+
+        for e in interior_edges:
             if not e.is_valid or len(e.link_faces) != 2:
                 continue
             f1, f2 = e.link_faces[0], e.link_faces[1]
@@ -803,7 +847,17 @@ def _dissolve_coplanar_interior_edges(bm, faces):
             if len(shared_verts) != 2:
                 continue
             try:
+                v_probe = e.verts[0]
                 bmesh.ops.dissolve_edges(bm, edges=[e], use_verts=False, use_face_split=False)
+                # Ensure newly merged face is tracked and keeps outward CAD normal winding
+                for nf in v_probe.link_faces:
+                    if nf.is_valid and cad_idx is not None and cad_idx_layer is not None:
+                        if nf[cad_idx_layer] == cad_idx:
+                            face_set.add(nf)
+                            if plane_n is not None:
+                                nf.normal_update()
+                                if nf.normal.dot(plane_n) < 0.0:
+                                    nf.normal_flip()
                 face_set = {f for f in face_set if f.is_valid}
                 changed = True
             except Exception:
@@ -904,6 +958,10 @@ def _merge_smooth_chains(outer_runs, face):
     if len(sharp_indices) != 4:
         return [(v, uv) for v, uv, _, _ in edge_data]
 
+    surf = BRepAdaptor_Surface(face, True)
+    pu = surf.UPeriod() if surf.IsUPeriodic() else 0.0
+    pv = surf.VPeriod() if surf.IsVPeriodic() else 0.0
+
     sides = []
     for k in range(4):
         start_idx = sharp_indices[k]
@@ -917,6 +975,8 @@ def _merge_smooth_chains(outer_runs, face):
                 v_chain.extend(vs)
                 uv_chain.extend(uvs)
             else:
+                if pu > 0.0 or pv > 0.0:
+                    uvs = _unwrap_uv_chain_to_ref(uvs, uv_chain[-1], pu, pv)
                 v_chain.extend(vs[1:])
                 uv_chain.extend(uvs[1:])
             idx = (idx + 1) % n
@@ -1510,13 +1570,13 @@ def _mesh_dome_quad_grid(
     active_ring_v = list(ring_v)
     k_pillow = max(0, int(pillow_rings))
     if k_pillow > 0:
-        # Step inward cleanly toward apex: each ring advances evenly in geodesic angle
-        # leaving a well-proportioned inner cap (~35-50% of radius) for the s0 x s1 grid
+        # Step inward cleanly toward apex using progressive cosine easing so
+        # concentric O-grid rings transition smoothly into the inner s0 x s1 cap
         max_frac = min(0.62, 0.16 * k_pillow + 0.14)
+        ring_fracs = refinement.progressive_ring_fractions(k_pillow, max_frac=max_frac, mode="cosine")
         outer_pts_3d = [v.co * inv_scale for v in ring_v]
         prev_ring = active_ring_v
-        for r_idx in range(1, k_pillow + 1):
-            frac = max_frac * (r_idx / k_pillow)
+        for frac in ring_fracs:
             next_ring = []
             for p_b in outer_pts_3d:
                 if is_sphere:
@@ -2177,6 +2237,26 @@ def _mesh_flat_face(
                 vert_normals[(cad_idx, v)] = plane_n
 
         f = _make_bm_face(bm, outer_verts, cat_slot, cad_idx, cad_idx_layer, plane_n)
+        if f is None and len(outer_verts) >= 3:
+            # Guard: if outer_verts has a pinch/duplicate vertex preventing direct N-gon
+            # creation, tessellate in 2D UV space so this flat CAD face is NEVER dropped!
+            poly_2d = [[Vector((u, v)) for (u, v) in outer_uvs]]
+            tris_fb = tessellate_polygon(poly_2d)
+            created_fb = []
+            for i0, i1, i2 in tris_fb:
+                tf = _make_bm_face(
+                    bm, (outer_verts[i0], outer_verts[i1], outer_verts[i2]),
+                    cat_slot, cad_idx, cad_idx_layer, plane_n,
+                )
+                if tf is not None:
+                    created_fb.append(tf)
+            if flat_face_mode == "NGON" and created_fb:
+                _dissolve_coplanar_interior_edges(bm, created_fb, cad_idx, cad_idx_layer, plane_n)
+            elif flat_face_mode in ("PLANAR_QUAD", "TOPOLOGY_QUAD") and created_fb:
+                bmesh.ops.join_triangles(
+                    bm, faces=created_fb, angle_face_threshold=0.05, angle_shape_threshold=0.7
+                )
+            return {}
         if f is not None and flat_face_mode in ("PLANAR_TRI", "PLANAR_QUAD", "TOPOLOGY_QUAD"):
             if len(outer_verts) > 4:
                 res = bmesh.ops.triangulate(bm, faces=[f])
@@ -2277,7 +2357,7 @@ def _mesh_flat_face(
             created_faces.append(f)
 
     if flat_face_mode == "NGON":
-        _dissolve_coplanar_interior_edges(bm, created_faces)
+        _dissolve_coplanar_interior_edges(bm, created_faces, cad_idx, cad_idx_layer, plane_n)
     elif flat_face_mode in ("PLANAR_QUAD", "TOPOLOGY_QUAD") and created_faces:
         bmesh.ops.join_triangles(
             bm,
@@ -2316,14 +2396,26 @@ def _mesh_adaptive_uv_projected(
     holes_2d = []
     poly_loops_2d = [[Vector((u, v)) for (u, v) in outer_uvs]]
 
+    pu = surf.UPeriod() if surf.IsUPeriodic() else 0.0
+    pv = surf.VPeriod() if surf.IsVPeriodic() else 0.0
+    outer_u_mid = 0.5 * (min(p[0] for p in outer_2d) + max(p[0] for p in outer_2d))
+    outer_v_mid = 0.5 * (min(p[1] for p in outer_2d) + max(p[1] for p in outer_2d))
+
     for hole_runs in inner_runs:
         h_verts, h_uvs = _runs_to_loop_with_uvs(hole_runs, face)
         if len(h_verts) >= 3:
-            all_verts.extend(h_verts)
             h_tuples = [(u, v) for (u, v) in h_uvs]
+            if pu > 0.0 or pv > 0.0:
+                hc_u = sum(p[0] for p in h_tuples) / len(h_tuples)
+                hc_v = sum(p[1] for p in h_tuples) / len(h_tuples)
+                du_h = round((outer_u_mid - hc_u) / pu) * pu if pu > 0.0 else 0.0
+                dv_h = round((outer_v_mid - hc_v) / pv) * pv if pv > 0.0 else 0.0
+                if abs(du_h) > 1e-9 or abs(dv_h) > 1e-9:
+                    h_tuples = [(u + du_h, v + dv_h) for (u, v) in h_tuples]
+            all_verts.extend(h_verts)
             all_uvs.extend(h_tuples)
             holes_2d.append(h_tuples)
-            poly_loops_2d.append([Vector((u, v)) for (u, v) in h_uvs])
+            poly_loops_2d.append([Vector((u, v)) for (u, v) in h_tuples])
 
     for v, uv in zip(all_verts, all_uvs):
         n = _surface_normal(gprop, uv[0], uv[1])
@@ -2642,12 +2734,12 @@ def _mesh_adaptive_uv_projected(
 
 def _mesh_trimmed_curved_face(
     bm, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
-    cad_idx_layer, vert_normals
+    cad_idx_layer, vert_normals, scale=0.001
 ):
     """
     Watertight fallback for trimmed curved faces (e.g. curved walls with holes
-    or irregular >4-sided NURBS patches): tessellates in UV space using the
-    exact shared boundary vertices, then joins compatible triangles into quads.
+    or irregular >4-sided NURBS patches): tessellates in unwrapped UV space using
+    the exact shared boundary vertices, then joins compatible triangles into quads.
     """
     outer_verts, outer_uvs = _runs_to_loop_with_uvs(outer_runs, face)
     if len(outer_verts) < 3:
@@ -2657,9 +2749,22 @@ def _mesh_trimmed_curved_face(
     all_uvs = list(outer_uvs)
     poly_loops_2d = [[Vector((u, v)) for (u, v) in outer_uvs]]
 
+    surf = BRepAdaptor_Surface(face, True)
+    pu = surf.UPeriod() if surf.IsUPeriodic() else 0.0
+    pv = surf.VPeriod() if surf.IsVPeriodic() else 0.0
+    outer_u_mid = 0.5 * (min(p[0] for p in outer_uvs) + max(p[0] for p in outer_uvs))
+    outer_v_mid = 0.5 * (min(p[1] for p in outer_uvs) + max(p[1] for p in outer_uvs))
+
     for hole_runs in inner_runs:
         h_verts, h_uvs = _runs_to_loop_with_uvs(hole_runs, face)
         if len(h_verts) >= 3:
+            if pu > 0.0 or pv > 0.0:
+                hc_u = sum(p[0] for p in h_uvs) / len(h_uvs)
+                hc_v = sum(p[1] for p in h_uvs) / len(h_uvs)
+                du_h = round((outer_u_mid - hc_u) / pu) * pu if pu > 0.0 else 0.0
+                dv_h = round((outer_v_mid - hc_v) / pv) * pv if pv > 0.0 else 0.0
+                if abs(du_h) > 1e-9 or abs(dv_h) > 1e-9:
+                    h_uvs = [(u + du_h, v + dv_h) for (u, v) in h_uvs]
             all_verts.extend(h_verts)
             all_uvs.extend(h_uvs)
             poly_loops_2d.append([Vector((u, v)) for (u, v) in h_uvs])
@@ -2669,15 +2774,25 @@ def _mesh_trimmed_curved_face(
         if n is not None:
             vert_normals[(cad_idx, v)] = n
 
+    try:
+        sas = ShapeAnalysis_Surface(BRep_Tool.Surface_s(face))
+    except Exception:
+        sas = None
+
     tris = tessellate_polygon(poly_loops_2d)
     created_faces = []
     for i0, i1, i2 in tris:
-        mid_u = (all_uvs[i0][0] + all_uvs[i1][0] + all_uvs[i2][0]) / 3.0
-        mid_v = (all_uvs[i0][1] + all_uvs[i1][1] + all_uvs[i2][1]) / 3.0
-        tn = _surface_normal(gprop, mid_u, mid_v)
+        tri_verts = (all_verts[i0], all_verts[i1], all_verts[i2])
+        tn = _compute_conditioned_target_normal(
+            tri_verts, vert_normals, cad_idx, gprop=gprop, scale=scale, sas=sas
+        )
+        if tn is None:
+            mid_u = (all_uvs[i0][0] + all_uvs[i1][0] + all_uvs[i2][0]) / 3.0
+            mid_v = (all_uvs[i0][1] + all_uvs[i1][1] + all_uvs[i2][1]) / 3.0
+            tn = _surface_normal(gprop, mid_u, mid_v)
         f = _make_bm_face(
             bm,
-            (all_verts[i0], all_verts[i1], all_verts[i2]),
+            tri_verts,
             cat_slot,
             cad_idx,
             cad_idx_layer,
@@ -2734,9 +2849,15 @@ def build_cad_preview_mesh(shape, mesh_data, params):
     tessellation so the user can inspect the untouched STEP part and CAD face
     classification before clicking Confirm & Retopologize.
     """
-    classified, _ = classify_shape_with_map(
-        shape, fillet_max_radius=params["fillet_max_radius"]
-    )
+    fillet_r = float(params["fillet_max_radius"])
+    cc = _SHAPE_CACHE.get("classified_cache")
+    if cc is not None and cc[0] is shape and abs(cc[1] - fillet_r) < 1e-4:
+        classified, edge_face_buckets = cc[2], cc[3]
+    else:
+        classified, edge_face_buckets = classify_shape_with_map(
+            shape, fillet_max_radius=fillet_r
+        )
+        _SHAPE_CACHE["classified_cache"] = (shape, fillet_r, classified, edge_face_buckets)
 
     BRepMesh_IncrementalMesh(shape, 0.1, False, 0.5, True)
 
@@ -2831,9 +2952,15 @@ def build_retopo_mesh(shape, mesh_data, params):
 
     Returns a stats dict with CAD face counts and resulting topology metrics.
     """
-    classified, edge_face_buckets = classify_shape_with_map(
-        shape, fillet_max_radius=params["fillet_max_radius"]
-    )
+    fillet_r = float(params["fillet_max_radius"])
+    cc = _SHAPE_CACHE.get("classified_cache")
+    if cc is not None and cc[0] is shape and abs(cc[1] - fillet_r) < 1e-4:
+        classified, edge_face_buckets = cc[2], cc[3]
+    else:
+        classified, edge_face_buckets = classify_shape_with_map(
+            shape, fillet_max_radius=fillet_r
+        )
+        _SHAPE_CACHE["classified_cache"] = (shape, fillet_r, classified, edge_face_buckets)
 
     bm = bmesh.new()
     cad_idx_layer = bm.faces.layers.int.new("cad_face_idx")
@@ -2901,7 +3028,7 @@ def build_retopo_mesh(shape, mesh_data, params):
                     bm, vert_map, face, gprop, outer_runs, inner_runs, cat_slot, cad_idx,
                     cad_idx_layer, vert_normals, params,
                 ) or {}
-                new_faces = [f for f in bm.faces if f not in before_faces and f.is_valid]
+                new_faces = [f for f in bm.faces if f.is_valid and f not in before_faces]
                 used_path = "flat"
                 used_rationale = ranked[0][1] if ranked else "planar_surface"
                 path_counts["flat"] += 1
@@ -2953,31 +3080,24 @@ def build_retopo_mesh(shape, mesh_data, params):
                     if sname == "trimmed_fallback":
                         _mesh_trimmed_curved_face(
                             bm, face, gprop, outer_runs, inner_runs, cat_slot,
-                            cad_idx, cad_idx_layer, vert_normals,
+                            cad_idx, cad_idx_layer, vert_normals, scale=scale,
                         )
                         return True
                     return False
 
-                def _rollback_attempt(new_faces_list, before_verts_set, before_edges_set):
+                def _rollback_attempt(new_faces_list):
                     """Deletes faces, ghost wire edges, AND orphaned non-boundary
-                    vertices from a rejected attempt so rollbacks never leave
-                    redundant crossing wire edges or break `registry.boundary_verts`."""
+                    vertices from a rejected attempt without scanning/copying edges
+                    or vertices on the happy path."""
                     if new_faces_list:
                         bmesh.ops.delete(bm, geom=new_faces_list, context='FACES_ONLY')
-                    ghost_edges = [
-                        e for e in bm.edges
-                        if e.is_valid
-                        and e not in before_edges_set
-                        and len(e.link_faces) == 0
-                    ]
-                    if ghost_edges:
-                        for ge in ghost_edges:
-                            if ge.is_valid:
-                                bm.edges.remove(ge)
+                    ghost_edges = [e for e in bm.edges if e.is_valid and len(e.link_faces) == 0]
+                    for ge in ghost_edges:
+                        if ge.is_valid:
+                            bm.edges.remove(ge)
                     orphans = [
                         v for v in bm.verts
                         if v.is_valid
-                        and v not in before_verts_set
                         and v not in registry.boundary_verts
                         and len(v.link_faces) == 0
                     ]
@@ -3013,15 +3133,13 @@ def build_retopo_mesh(shape, mesh_data, params):
 
                     for pass_idx, (d_scale, p_rings) in enumerate(refinement_passes):
                         before_faces = set(bm.faces)
-                        before_verts = set(bm.verts)
-                        before_edges = set(bm.edges)
                         handled = _run_curved_strategy(
                             strat_name, density_scale=d_scale, pillow_rings=p_rings
                         )
-                        new_faces = [f for f in bm.faces if f not in before_faces and f.is_valid]
+                        new_faces = [f for f in bm.faces if f.is_valid and f not in before_faces]
 
                         if not handled or not new_faces:
-                            _rollback_attempt(new_faces, before_verts, before_edges)
+                            _rollback_attempt(new_faces)
                             if pass_idx == 0:
                                 recovery_log.append(f"{strat_name}:not_applicable")
                             break
@@ -3104,7 +3222,7 @@ def build_retopo_mesh(shape, mesh_data, params):
                         else:
                             tag = f"{strat_name}[x{d_scale}]"
                         recovery_log.append(f"{tag}:{val.status}({val.failure_reason})")
-                        _rollback_attempt(new_faces, before_verts, before_edges)
+                        _rollback_attempt(new_faces)
 
                         # Only refine further if geometric error (not pure aspect/topo) caused failure
                         if val.geom_ok:

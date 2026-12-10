@@ -115,13 +115,24 @@ def _v3_norm(a):
 
 def _pt_seg_dist_3d(p, a, b):
     """Returns `(distance, t)` from 3D point `p` to segment `a-b` (`t in [0, 1]`)."""
-    ab = _v3_sub(b, a)
-    lsq = _v3_dot(ab, ab)
+    abx = b[0] - a[0]
+    aby = b[1] - a[1]
+    abz = b[2] - a[2]
+    lsq = abx * abx + aby * aby + abz * abz
     if lsq < 1e-12:
-        return _v3_len(_v3_sub(p, a)), 0.0
-    t = max(0.0, min(1.0, _v3_dot(_v3_sub(p, a), ab) / lsq))
-    proj = (a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t)
-    return _v3_len(_v3_sub(p, proj)), t
+        dx = p[0] - a[0]
+        dy = p[1] - a[1]
+        dz = p[2] - a[2]
+        return math.sqrt(dx * dx + dy * dy + dz * dz), 0.0
+    t = ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby + (p[2] - a[2]) * abz) / lsq
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    dx = p[0] - (a[0] + abx * t)
+    dy = p[1] - (a[1] + aby * t)
+    dz = p[2] - (a[2] + abz * t)
+    return math.sqrt(dx * dx + dy * dy + dz * dz), t
 
 
 def _seg_seg_dist_3d(a0, a1, b0, b1):
@@ -129,14 +140,20 @@ def _seg_seg_dist_3d(a0, a1, b0, b1):
     Returns `(distance, s, t)` for closest points between 3D segments
     `a0->a1` (`s in [0, 1]`) and `b0->b1` (`t in [0, 1]`).
     """
-    u = _v3_sub(a1, a0)
-    v = _v3_sub(b1, b0)
-    w = _v3_sub(a0, b0)
-    a = _v3_dot(u, u)
-    b = _v3_dot(u, v)
-    c = _v3_dot(v, v)
-    d = _v3_dot(u, w)
-    e = _v3_dot(v, w)
+    ux = a1[0] - a0[0]
+    uy = a1[1] - a0[1]
+    uz = a1[2] - a0[2]
+    vx = b1[0] - b0[0]
+    vy = b1[1] - b0[1]
+    vz = b1[2] - b0[2]
+    wx = a0[0] - b0[0]
+    wy = a0[1] - b0[1]
+    wz = a0[2] - b0[2]
+    a = ux * ux + uy * uy + uz * uz
+    b = ux * vx + uy * vy + uz * vz
+    c = vx * vx + vy * vy + vz * vz
+    d = ux * wx + uy * wy + uz * wz
+    e = vx * wx + vy * wy + vz * wz
     denom = a * c - b * b
 
     if denom < 1e-12:
@@ -154,63 +171,178 @@ def _seg_seg_dist_3d(a0, a1, b0, b1):
                 best_dist, best_s, best_t = dist, s_val, t_val
         return best_dist, best_s, best_t
 
-    s = max(0.0, min(1.0, (b * e - c * d) / denom))
-    t = max(0.0, min(1.0, (a * e - b * d) / denom))
-    # Re-project clamped s onto segment b and vice versa for exact endpoint clamping
-    p = (a0[0] + u[0] * s, a0[1] + u[1] * s, a0[2] + u[2] * s)
-    q = (b0[0] + v[0] * t, b0[1] + v[1] * t, b0[2] + v[2] * t)
-    return _v3_len(_v3_sub(p, q)), s, t
+    s = (b * e - c * d) / denom
+    if s < 0.0:
+        s = 0.0
+    elif s > 1.0:
+        s = 1.0
+    t = (a * e - b * d) / denom
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    dx = (a0[0] + ux * s) - (b0[0] + vx * t)
+    dy = (a0[1] + uy * s) - (b0[1] + vy * t)
+    dz = (a0[2] + uz * s) - (b0[2] + vz * t)
+    return math.sqrt(dx * dx + dy * dy + dz * dz), s, t
 
 
 def _detect_3d_intersections_and_tjunctions(unique_verts_mm, unique_edges, tol_mm=1e-3):
     """
-    AABB-pruned detector for:
+    3D uniform spatial hash grid (`O(E + V)`) exact detector for:
       - `intersecting_edges`: pairs of non-adjacent 3D edges whose closest
         interior points (`0.02 < s, t < 0.98`) are within `tol_mm`.
       - `t_junctions`: vertices lying strictly in the interior (`0.02 < t < 0.98`)
-        of a non-incident edge within `tol_mm`.
+        of a non-incident edge within local edge-scaled tolerance.
     """
     n_e = len(unique_edges)
-    if n_e == 0:
+    if n_e == 0 or not unique_verts_mm:
         return 0, 0
 
-    e_aabbs = []
-    for a, b in unique_edges:
-        pa, pb = unique_verts_mm[a], unique_verts_mm[b]
-        e_aabbs.append((
-            min(pa[0], pb[0]) - tol_mm, max(pa[0], pb[0]) + tol_mm,
-            min(pa[1], pb[1]) - tol_mm, max(pa[1], pb[1]) + tol_mm,
-            min(pa[2], pb[2]) - tol_mm, max(pa[2], pb[2]) + tol_mm,
-        ))
+    edge_recs = []
+    adj_map = {}
+    elens = []
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
 
+    for a, b in unique_edges:
+        adj_map.setdefault(a, set()).add(b)
+        adj_map.setdefault(b, set()).add(a)
+        pa, pb = unique_verts_mm[a], unique_verts_mm[b]
+        pax, pay, paz = pa[0], pa[1], pa[2]
+        pbx, pby, pbz = pb[0], pb[1], pb[2]
+        dx = pbx - pax
+        dy = pby - pay
+        dz = pbz - paz
+        elen = math.sqrt(dx * dx + dy * dy + dz * dz)
+        elens.append(elen)
+
+        if pax <= pbx:
+            ex0, ex1 = pax - tol_mm, pbx + tol_mm
+        else:
+            ex0, ex1 = pbx - tol_mm, pax + tol_mm
+        if pay <= pby:
+            ey0, ey1 = pay - tol_mm, pby + tol_mm
+        else:
+            ey0, ey1 = pby - tol_mm, pay + tol_mm
+        if paz <= pbz:
+            ez0, ez1 = paz - tol_mm, pbz + tol_mm
+        else:
+            ez0, ez1 = pbz - tol_mm, paz + tol_mm
+
+        if ex0 < min_x:
+            min_x = ex0
+        if ex1 > max_x:
+            max_x = ex1
+        if ey0 < min_y:
+            min_y = ey0
+        if ey1 > max_y:
+            max_y = ey1
+        if ez0 < min_z:
+            min_z = ez0
+        if ez1 > max_z:
+            max_z = ez1
+
+        edge_recs.append((ex0, ex1, ey0, ey1, ez0, ez1, a, b, elen))
+
+    med_elen = sorted(elens)[n_e // 2]
+    max_span = max(max_x - min_x, max_y - min_y, max_z - min_z)
+    cell = max(med_elen * 1.5, max_span / 64.0, tol_mm * 10.0, 1e-3)
+    inv_cell = 1.0 / cell
+    mfloor = math.floor
+
+    grid = {}
+    long_edges = []
+    for ei, (ex0, ex1, ey0, ey1, ez0, ez1, _a, _b, _elen) in enumerate(edge_recs):
+        ix0, ix1 = mfloor(ex0 * inv_cell), mfloor(ex1 * inv_cell)
+        iy0, iy1 = mfloor(ey0 * inv_cell), mfloor(ey1 * inv_cell)
+        iz0, iz1 = mfloor(ez0 * inv_cell), mfloor(ez1 * inv_cell)
+        n_cells = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1)
+        if n_cells > 64:
+            long_edges.append(ei)
+            continue
+        for ix in range(ix0, ix1 + 1):
+            for iy in range(iy0, iy1 + 1):
+                for iz in range(iz0, iz1 + 1):
+                    ck = (ix, iy, iz)
+                    bucket = grid.get(ck)
+                    if bucket is None:
+                        grid[ck] = [ei]
+                    else:
+                        bucket.append(ei)
+
+    # 1. Spatial-hash edge-edge intersection check
     intersections = 0
-    for i in range(n_e):
-        a1, b1 = unique_edges[i]
-        ax0, ax1, ay0, ay1, az0, az1 = e_aabbs[i]
+    seen_pairs = set()
+    for bucket in grid.values():
+        nb = len(bucket)
+        if nb < 2:
+            continue
+        for ii in range(nb):
+            i = bucket[ii]
+            ax0, ax1, ay0, ay1, az0, az1, a1, b1, _ = edge_recs[i]
+            pa1, pb1 = unique_verts_mm[a1], unique_verts_mm[b1]
+            for jj in range(ii + 1, nb):
+                j = bucket[jj]
+                ax0_2, ax1_2, ay0_2, ay1_2, az0_2, az1_2, a2, b2, _ = edge_recs[j]
+                if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
+                    continue
+                if ax1 < ax0_2 or ax1_2 < ax0 or ay1 < ay0_2 or ay1_2 < ay0 or az1 < az0_2 or az1_2 < az0:
+                    continue
+                pair_key = i * n_e + j
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                dist, s, t = _seg_seg_dist_3d(pa1, pb1, unique_verts_mm[a2], unique_verts_mm[b2])
+                if dist < tol_mm and 0.02 < s < 0.98 and 0.02 < t < 0.98:
+                    intersections += 1
+
+    for li in long_edges:
+        ax0, ax1, ay0, ay1, az0, az1, a1, b1, _ = edge_recs[li]
         pa1, pb1 = unique_verts_mm[a1], unique_verts_mm[b1]
-        for j in range(i + 1, n_e):
-            a2, b2 = unique_edges[j]
+        for j in range(n_e):
+            if j == li:
+                continue
+            bx0, bx1, by0, by1, bz0, bz1, a2, b2, _ = edge_recs[j]
             if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
                 continue
-            bx0, bx1, by0, by1, bz0, bz1 = e_aabbs[j]
             if ax1 < bx0 or bx1 < ax0 or ay1 < by0 or by1 < ay0 or az1 < bz0 or bz1 < az0:
                 continue
+            lo, hi = (li, j) if li < j else (j, li)
+            pair_key = lo * n_e + hi
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
             dist, s, t = _seg_seg_dist_3d(pa1, pb1, unique_verts_mm[a2], unique_verts_mm[b2])
             if dist < tol_mm and 0.02 < s < 0.98 and 0.02 < t < 0.98:
                 intersections += 1
 
+    # 2. Spatial-hash T-junction check (O(V))
     t_juncs = 0
-    for i in range(n_e):
-        a, b = unique_edges[i]
-        ax0, ax1, ay0, ay1, az0, az1 = e_aabbs[i]
-        pa, pb = unique_verts_mm[a], unique_verts_mm[b]
-        for vi, pv in enumerate(unique_verts_mm):
-            if vi == a or vi == b:
+    for vi, pv in enumerate(unique_verts_mm):
+        px, py, pz = pv[0], pv[1], pv[2]
+        ck = (mfloor(px * inv_cell), mfloor(py * inv_cell), mfloor(pz * inv_cell))
+        cell_edges = grid.get(ck)
+        if not cell_edges and not long_edges:
+            continue
+        if cell_edges and long_edges:
+            cand_iter = cell_edges + long_edges
+        elif cell_edges:
+            cand_iter = cell_edges
+        else:
+            cand_iter = long_edges
+
+        for ei in cand_iter:
+            ex0, ex1, ey0, ey1, ez0, ez1, a, b, elen = edge_recs[ei]
+            if elen < 1e-6 or vi == a or vi == b:
                 continue
-            if pv[0] < ax0 or pv[0] > ax1 or pv[1] < ay0 or pv[1] > ay1 or pv[2] < az0 or pv[2] > az1:
+            if px < ex0 or px > ex1 or py < ey0 or py > ey1 or pz < ez0 or pz > ez1:
                 continue
-            dist, t = _pt_seg_dist_3d(pv, pa, pb)
-            if dist < tol_mm and 0.02 < t < 0.98:
+            if vi in adj_map.get(a, ()) and vi in adj_map.get(b, ()):
+                continue
+            local_tol = tol_mm if 0.002 * elen >= tol_mm else (1e-4 if 0.002 * elen <= 1e-4 else 0.002 * elen)
+            dist, t = _pt_seg_dist_3d(pv, unique_verts_mm[a], unique_verts_mm[b])
+            if dist < local_tol and 0.02 < t < 0.98:
                 t_juncs += 1
 
     return intersections, t_juncs
@@ -238,9 +370,19 @@ def _poly_aspect_3d(pts):
     n = len(pts)
     if n < 3:
         return 999.0
-    lens = [_v3_len(_v3_sub(pts[(i + 1) % n], pts[i])) for i in range(n)]
-    mn = min(lens)
-    mx = max(lens)
+    mn = float("inf")
+    mx = 0.0
+    for i in range(n):
+        p0 = pts[i]
+        p1 = pts[i + 1 if i + 1 < n else 0]
+        dx = p1[0] - p0[0]
+        dy = p1[1] - p0[1]
+        dz = p1[2] - p0[2]
+        l = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if l < mn:
+            mn = l
+        if l > mx:
+            mx = l
     if mn < 1e-9:
         return 999.0
     return mx / mn
@@ -267,30 +409,56 @@ def quad_angles_and_jacobian_3d(pts, ref_normal=None):
     if len(pts) != 4:
         return 60.0, 60.0, 1.0
 
-    _, poly_n = _poly_area_and_normal_3d(pts)
-    n_ref = ref_normal if (ref_normal is not None and _v3_len(ref_normal) > 0.5) else poly_n
-    if _v3_len(n_ref) < 0.5:
-        return 0.0, 180.0, -1.0
+    if ref_normal is not None and (ref_normal[0] * ref_normal[0] + ref_normal[1] * ref_normal[1] + ref_normal[2] * ref_normal[2]) > 0.25:
+        n_ref = ref_normal
+    else:
+        _, n_ref = _poly_area_and_normal_3d(pts)
+        if (n_ref[0] * n_ref[0] + n_ref[1] * n_ref[1] + n_ref[2] * n_ref[2]) < 0.25:
+            return 0.0, 180.0, -1.0
 
+    nrx, nry, nrz = n_ref
     min_ang = 180.0
     max_ang = 0.0
     min_jac = 1.0
+    acos = math.acos
+    deg = math.degrees
+    sqrt = math.sqrt
 
     for i in range(4):
-        e_next = _v3_norm(_v3_sub(pts[(i + 1) % 4], pts[i]))
-        e_prev = _v3_norm(_v3_sub(pts[(i - 1) % 4], pts[i]))
-        if _v3_len(e_next) < 0.5 or _v3_len(e_prev) < 0.5:
+        pi = pts[i]
+        pn = pts[(i + 1) & 3]
+        pp = pts[(i - 1) & 3]
+        nx_v = pn[0] - pi[0]
+        ny_v = pn[1] - pi[1]
+        nz_v = pn[2] - pi[2]
+        ln_sq = nx_v * nx_v + ny_v * ny_v + nz_v * nz_v
+        px_v = pp[0] - pi[0]
+        py_v = pp[1] - pi[1]
+        pz_v = pp[2] - pi[2]
+        lp_sq = px_v * px_v + py_v * py_v + pz_v * pz_v
+        if ln_sq < 1e-24 or lp_sq < 1e-24:
             return 0.0, 180.0, -1.0
+        inv_ln = 1.0 / sqrt(ln_sq)
+        inv_lp = 1.0 / sqrt(lp_sq)
+        ux, uy, uz = nx_v * inv_ln, ny_v * inv_ln, nz_v * inv_ln
+        vx, vy, vz = px_v * inv_lp, py_v * inv_lp, pz_v * inv_lp
 
-        dot = max(-1.0, min(1.0, _v3_dot(e_next, e_prev)))
-        ang = math.degrees(math.acos(dot))
+        dot = ux * vx + uy * vy + uz * vz
+        if dot < -1.0:
+            dot = -1.0
+        elif dot > 1.0:
+            dot = 1.0
+        ang = deg(acos(dot))
         if ang < min_ang:
             min_ang = ang
         if ang > max_ang:
             max_ang = ang
 
         # Cross product e_next x e_prev aligns with CCW normal
-        jac = _v3_dot(n_ref, _v3_cross(e_next, e_prev))
+        cx = uy * vz - uz * vy
+        cy = uz * vx - ux * vz
+        cz = ux * vy - uy * vx
+        jac = nrx * cx + nry * cy + nrz * cz
         if jac < min_jac:
             min_jac = jac
 
@@ -340,6 +508,7 @@ def validate_face_polygons(
     unique_verts_mm = []
     edge_set = set()
     seen_face_keys = set()
+    poly_vids_list = []
     dup_faces = 0
 
     for pts in polys_mm:
@@ -352,6 +521,7 @@ def validate_face_polygons(
                 v_index_map[vk] = vid
                 unique_verts_mm.append(p)
             f_vids.append(vid)
+        poly_vids_list.append(f_vids)
         fk = frozenset(f_vids)
         if fk in seen_face_keys:
             dup_faces += 1
@@ -367,7 +537,17 @@ def validate_face_polygons(
         unique_verts_mm, list(edge_set), tol_mm=1e-3
     )
 
-    for pts in polys_mm:
+    # Evaluate vertex boundary correspondence once per unique vertex (avoids 4x redundant calls)
+    if surface_dist_fn is not None:
+        for vp in unique_verts_mm:
+            try:
+                bound_devs.append(float(surface_dist_fn(vp)))
+            except Exception:
+                pass
+
+    seen_edge_mids = set()
+    for poly_idx, pts in enumerate(polys_mm):
+        f_vids = poly_vids_list[poly_idx]
         nv = len(pts)
         if nv == 4:
             quads += 1
@@ -396,55 +576,54 @@ def validate_face_polygons(
             if mn_j <= 0.0:
                 inverted += 1
 
-        # Multi-point surface deviation & boundary correspondence
-        if surface_dist_fn is not None:
-            # 1. Vertices (boundary/surface correspondence)
-            for p in pts:
+        # Multi-point surface deviation & normal deviation
+        need_centroid = (surface_dist_fn is not None and is_curved) or (
+            surface_normal_fn is not None and _v3_len(poly_n) > 0.5
+        )
+        poly_c = _poly_centroid_3d(pts) if need_centroid else None
+
+        if surface_dist_fn is not None and is_curved:
+            # Polygon centroid
+            try:
+                surf_devs.append(float(surface_dist_fn(poly_c)))
+            except Exception:
+                pass
+
+            # Shared edge midpoints (evaluated once per unique edge)
+            for i in range(nv):
+                va, vb = f_vids[i], f_vids[(i + 1) % nv]
+                ek = (va, vb) if va < vb else (vb, va)
+                if ek in seen_edge_mids:
+                    continue
+                seen_edge_mids.add(ek)
+                p0, p1 = pts[i], pts[(i + 1) % nv]
+                mid = (0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2]))
                 try:
-                    bound_devs.append(float(surface_dist_fn(p)))
+                    surf_devs.append(float(surface_dist_fn(mid)))
                 except Exception:
                     pass
 
-            if is_curved:
-                # 2. Polygon centroid
-                c = _poly_centroid_3d(pts)
-                try:
-                    surf_devs.append(float(surface_dist_fn(c)))
-                except Exception:
-                    pass
-
-                # 3. Edge midpoints (catches chord sag on cylinders/spheres!)
-                for i in range(nv):
-                    p0, p1 = pts[i], pts[(i + 1) % nv]
-                    mid = (0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2]))
+            # Interior bilinear samples on all 4 quadrants of quads
+            if nv == 4:
+                for s, t in ((0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75)):
+                    w00 = (1.0 - s) * (1.0 - t)
+                    w10 = s * (1.0 - t)
+                    w11 = s * t
+                    w01 = (1.0 - s) * t
+                    q_in = (
+                        w00 * pts[0][0] + w10 * pts[1][0] + w11 * pts[2][0] + w01 * pts[3][0],
+                        w00 * pts[0][1] + w10 * pts[1][1] + w11 * pts[2][1] + w01 * pts[3][1],
+                        w00 * pts[0][2] + w10 * pts[1][2] + w11 * pts[2][2] + w01 * pts[3][2],
+                    )
                     try:
-                        surf_devs.append(float(surface_dist_fn(mid)))
+                        surf_devs.append(float(surface_dist_fn(q_in)))
                     except Exception:
                         pass
 
-                # 4. Interior bilinear samples on all 4 quadrants of quads
-                # (catches sag, saddle, and off-diagonal ridge deviations!)
-                if nv == 4:
-                    for s, t in ((0.25, 0.25), (0.75, 0.25), (0.75, 0.75), (0.25, 0.75)):
-                        w00 = (1.0 - s) * (1.0 - t)
-                        w10 = s * (1.0 - t)
-                        w11 = s * t
-                        w01 = (1.0 - s) * t
-                        q_in = (
-                            w00 * pts[0][0] + w10 * pts[1][0] + w11 * pts[2][0] + w01 * pts[3][0],
-                            w00 * pts[0][1] + w10 * pts[1][1] + w11 * pts[2][1] + w01 * pts[3][1],
-                            w00 * pts[0][2] + w10 * pts[1][2] + w11 * pts[2][2] + w01 * pts[3][2],
-                        )
-                        try:
-                            surf_devs.append(float(surface_dist_fn(q_in)))
-                        except Exception:
-                            pass
-
         # Normal deviation at centroid
         if surface_normal_fn is not None and _v3_len(poly_n) > 0.5:
-            c = _poly_centroid_3d(pts)
             try:
-                cad_n = surface_normal_fn(c)
+                cad_n = surface_normal_fn(poly_c)
                 if cad_n is not None and _v3_len(cad_n) > 0.5:
                     dot = max(-1.0, min(1.0, abs(_v3_dot(poly_n, _v3_norm(cad_n)))))
                     norm_devs.append(math.degrees(math.acos(dot)))
@@ -623,18 +802,30 @@ def build_ocp_surface_evaluators(face, surf):
 
         sas = ShapeAnalysis_Surface(BRep_Tool.Surface_s(face))
         gprop = BRepGProp_Face(face)
+        uv_cache = [None, None]  # (last_p_tuple, (u, v))
+
+        def _cached_uv(p):
+            if uv_cache[0] == p:
+                return uv_cache[1]
+            gp_p = gp_Pnt(p[0], p[1], p[2])
+            uv = sas.ValueOfUV(gp_p, 1e-3)
+            uv_tup = (uv.X(), uv.Y())
+            uv_cache[0] = p
+            uv_cache[1] = uv_tup
+            return uv_tup
 
         def _gen_dist(p):
-            gp_p = gp_Pnt(p[0], p[1], p[2])
-            uv = sas.ValueOfUV(gp_p, 1e-3)
-            q = surf.Value(uv.X(), uv.Y())
-            return gp_p.Distance(q)
+            u_v, v_v = _cached_uv(p)
+            q = surf.Value(u_v, v_v)
+            dx = p[0] - q.X()
+            dy = p[1] - q.Y()
+            dz = p[2] - q.Z()
+            return math.sqrt(dx * dx + dy * dy + dz * dz)
 
         def _gen_norm(p):
-            gp_p = gp_Pnt(p[0], p[1], p[2])
-            uv = sas.ValueOfUV(gp_p, 1e-3)
+            u_v, v_v = _cached_uv(p)
             qp, nv = gp_Pnt(), gp_Vec()
-            gprop.Normal(uv.X(), uv.Y(), qp, nv)
+            gprop.Normal(u_v, v_v, qp, nv)
             if nv.Magnitude() > 1e-9:
                 return _v3_norm((nv.X(), nv.Y(), nv.Z()))
             return None
